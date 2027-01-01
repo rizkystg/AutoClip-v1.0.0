@@ -24,6 +24,7 @@
     "appId": "id.autoclip.desktop",
     "productName": "AutoClip",
     "asar": false,
+    "generateUpdatesFilesForAllChannels": true,
     "directories": {
       "output": "dist-installer"
     },

@@ -67,7 +67,7 @@ function setupAutoUpdater() {
       const msg = err instanceof Error ? err.message : 'Gagal memeriksa pembaruan.';
       if (/No published versions/i.test(msg)) {
         if (wasManual) {
-          sendUpdateStatus({ status: 'not-available', version: app.getVersion() });
+          sendUpdateStatus({ status: 'not-available', version: app.getVersion(), manual: true });
         }
         return { ok: true };
       }
@@ -108,7 +108,7 @@ function setupAutoUpdater() {
     autoUpdater.autoInstallOnAppQuit = true;
 
     autoUpdater.on('checking-for-update', () => {
-      sendUpdateStatus({ status: 'checking' });
+      sendUpdateStatus({ status: 'checking', manual: manualCheckInProgress });
     });
 
     autoUpdater.on('update-available', (info) => {
@@ -121,10 +121,12 @@ function setupAutoUpdater() {
 
     autoUpdater.on('update-not-available', () => {
       autoInstallWhenDownloaded = false;
+      const wasManual = manualCheckInProgress;
       manualCheckInProgress = false;
       sendUpdateStatus({
         status: 'not-available',
         version: app.getVersion(),
+        manual: wasManual,
       });
     });
 
@@ -162,6 +164,7 @@ function setupAutoUpdater() {
           sendUpdateStatus({
             status: 'not-available',
             version: app.getVersion(),
+            manual: true,
           });
         }
         return;

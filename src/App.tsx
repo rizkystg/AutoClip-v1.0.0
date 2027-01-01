@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Trash2, Upload } from 'lucide-react';
+import { Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
 import type {
   AnalysisOptions,
   AspectRatioPreset,
@@ -31,7 +31,7 @@ import { TimelineBar } from './components/TimelineBar';
 import { ClipInspector } from './components/ClipInspector';
 import { ExportQueueView } from './components/ExportQueueView';
 import { GuideView } from './components/GuideView';
-import { DesktopUpdateBar } from './components/DesktopUpdateBar';
+import { DesktopUpdateBar, type BrowserUpdateNotice } from './components/DesktopUpdateBar';
 
 type AppView = 'studio' | 'export' | 'guide';
 type ClipFilter = 'all' | 'selected';
@@ -136,6 +136,75 @@ export default function App() {
   const [savedProjects, setSavedProjects] = useState<SavedProjectMeta[]>(() =>
     loadSavedProjects()
   );
+  const [desktopVersion, setDesktopVersion] = useState<string>('1.0.0');
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [browserUpdateNotice, setBrowserUpdateNotice] = useState<BrowserUpdateNotice | null>(null);
+
+  useEffect(() => {
+    const bridge = window.klipDesktop;
+    if (!bridge?.isDesktop) return;
+    bridge
+      .getVersion()
+      .then((ver) => {
+        if (ver) setDesktopVersion(ver);
+      })
+      .catch(() => {});
+    return bridge.onUpdateStatus((payload) => {
+      if (payload.status === 'checking' || payload.status === 'available' || payload.status === 'downloading') {
+        if (payload.manual || payload.status !== 'checking') {
+          setCheckingUpdate(true);
+        }
+      } else {
+        setCheckingUpdate(false);
+      }
+    });
+  }, []);
+
+  const handleHeaderCheckUpdate = useCallback(async () => {
+    const bridge = window.klipDesktop;
+    if (bridge?.isDesktop) {
+      setCheckingUpdate(true);
+      try {
+        await bridge.checkForUpdates();
+      } finally {
+        setCheckingUpdate(false);
+      }
+      return;
+    }
+
+    setCheckingUpdate(true);
+    setBrowserUpdateNotice(null);
+    try {
+      const res = await fetch('/api/latest-release-info');
+      const data = await res.json();
+      if (!res.ok) {
+        setBrowserUpdateNotice({
+          type: 'error',
+          message: data?.error || 'Gagal memeriksa pembaruan dari GitHub.',
+        });
+        return;
+      }
+      if (data.hasUpdate) {
+        setBrowserUpdateNotice({
+          type: 'available',
+          message: `Pembaruan AutoClip v${data.latestVersion} tersedia di GitHub (versi saat ini v${data.currentVersion}).`,
+          downloadUrl: data.downloadUrl || '/api/download-setup-exe',
+        });
+      } else {
+        setBrowserUpdateNotice({
+          type: 'info',
+          message: `AutoClip sudah versi terbaru (v${data.latestVersion || data.currentVersion || '1.0.0'}).`,
+        });
+      }
+    } catch {
+      setBrowserUpdateNotice({
+        type: 'error',
+        message: 'Tidak dapat terhubung ke server untuk memeriksa pembaruan.',
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const reattachInputRef = useRef<HTMLInputElement | null>(null);
@@ -804,7 +873,9 @@ export default function App() {
           className="inline-flex shrink-0 items-baseline gap-2 whitespace-nowrap text-lg font-semibold tracking-tight text-[#F1F3F6]"
         >
           <span>AutoClip</span>
-          <span className="font-mono text-[11px] font-normal text-[#8E96A4]">v1.0.0</span>
+          <span className="font-mono text-[11px] font-normal text-[#8E96A4]">
+            v{desktopVersion}
+          </span>
         </button>
 
         <nav className="flex items-center gap-6 text-sm font-medium">
@@ -843,7 +914,16 @@ export default function App() {
           </button>
         </nav>
 
-        <div className="flex shrink-0 items-center">
+        <div className="flex shrink-0 items-center gap-2.5">
+          <button
+            type="button"
+            disabled={checkingUpdate}
+            onClick={handleHeaderCheckUpdate}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-white/15 px-3 py-2 text-xs font-medium text-[#E5E9F0] transition-colors hover:bg-white/[0.06] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+            Check for Update
+          </button>
           <button
             type="button"
             onClick={handleResetProject}
@@ -854,7 +934,10 @@ export default function App() {
         </div>
       </header>
 
-      <DesktopUpdateBar />
+      <DesktopUpdateBar
+        browserNotice={browserUpdateNotice}
+        onDismissBrowserNotice={() => setBrowserUpdateNotice(null)}
+      />
 
       {/* Main Content */}
       {view === 'guide' ? (

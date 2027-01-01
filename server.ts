@@ -1186,6 +1186,111 @@ async function startServer() {
     res.redirect(302, fallbackUrl);
   });
 
+  app.get('/api/latest-release-info', async (_req: Request, res: Response) => {
+    let owner = 'rizkystg';
+    let repo = 'AutoClip';
+    let currentVersion = '1.0.0';
+    try {
+      const candidates = [
+        path.join(__dirname, 'desktop', 'package.json'),
+        path.join(__dirname, '..', 'package.json'),
+      ];
+      for (const cfgPath of candidates) {
+        if (!fs.existsSync(cfgPath)) continue;
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+          currentVersion = parsed.version.trim();
+        }
+        const pub = parsed?.build?.publish?.[0];
+        if (pub?.owner && pub?.repo && pub.owner !== 'GANTI_USERNAME_GITHUB') {
+          owner = String(pub.owner);
+          repo = String(pub.repo);
+          break;
+        }
+      }
+    } catch {
+      // use defaults
+    }
+
+    const parseVer = (raw: string): [number, number, number] | null => {
+      const m = raw.trim().match(/(\d+)\.(\d+)\.(\d+)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+    };
+    const isNewer = (latest: string, current: string): boolean => {
+      const a = parseVer(latest);
+      const b = parseVer(current);
+      if (!a || !b) return false;
+      for (let i = 0; i < 3; i++) {
+        if (a[i] > b[i]) return true;
+        if (a[i] < b[i]) return false;
+      }
+      return false;
+    };
+
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      const ghRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'AutoClip',
+        },
+        signal: ctrl.signal,
+      }).finally(() => clearTimeout(timer));
+
+      if (ghRes.status === 404) {
+        res.json({
+          currentVersion,
+          latestVersion: currentVersion,
+          hasUpdate: false,
+          hasInstaller: false,
+          hasLatestYml: false,
+          releaseUrl: `https://github.com/${owner}/${repo}/releases`,
+        });
+        return;
+      }
+
+      if (!ghRes.ok) {
+        res.status(502).json({ error: `Gagal menghubungi GitHub (HTTP ${ghRes.status}).` });
+        return;
+      }
+
+      const release = (await ghRes.json()) as {
+        tag_name?: string;
+        name?: string;
+        html_url?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string }>;
+      };
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+      const setupAsset =
+        assets.find((a) => typeof a.name === 'string' && /setup.*\.exe$/i.test(a.name)) ||
+        assets.find((a) => typeof a.name === 'string' && /\.exe$/i.test(a.name));
+      const hasLatestYml = assets.some(
+        (a) => typeof a.name === 'string' && a.name.toLowerCase() === 'latest.yml'
+      );
+
+      const candidateVerText = `${setupAsset?.name || ''} ${release.tag_name || ''} ${release.name || ''}`;
+      const parsedLatest = parseVer(candidateVerText);
+      const latestVersion = parsedLatest ? parsedLatest.join('.') : currentVersion;
+      const hasUpdate = isNewer(latestVersion, currentVersion);
+
+      res.json({
+        currentVersion,
+        latestVersion,
+        hasUpdate,
+        hasInstaller: Boolean(setupAsset?.browser_download_url),
+        hasLatestYml,
+        tagName: release.tag_name || '',
+        releaseUrl: release.html_url || `https://github.com/${owner}/${repo}/releases/latest`,
+        downloadUrl: setupAsset?.browser_download_url || '/api/download-setup-exe',
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Gagal memeriksa pembaruan dari GitHub.',
+      });
+    }
+  });
+
   app.get('/api/export-capabilities', (req: Request, res: Response) => {
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const encoders = ffmpegAvailable ? detectHardwareEncoders(refresh).capabilities : [];
