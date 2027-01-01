@@ -129,10 +129,11 @@ const refineResponseSchema = {
 
 function formatApiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
-  if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(raw)) {
+  if (/\b401\b|UNAUTHENTICATED|API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(raw)) {
     return {
-      status: 403,
-      message: 'Kunci API Gemini belum aktif atau tidak valid. Silakan periksa di panel Settings > Secrets.',
+      status: 401,
+      message:
+        'API Key Gemini ditolak (401). Pastikan GEMINI_API_KEY di file .env sudah diisi dengan kunci aktif dari Google AI Studio (bukan MY_GEMINI_API_KEY), lalu tutup dan buka ulang aplikasi.',
     };
   }
   if (/RESOURCE_EXHAUSTED|quota|429/i.test(raw)) {
@@ -1303,9 +1304,11 @@ async function startServer() {
 
   app.post('/api/analyze-clips', async (req: Request, res: Response) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error: 'GEMINI_API_KEY belum dikonfigurasi pada server. Silakan periksa Settings > Secrets.',
+      const activeKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!activeKey || activeKey === 'MY_GEMINI_API_KEY') {
+        res.status(401).json({
+          error:
+            'GEMINI_API_KEY belum diisi atau masih berisi placeholder MY_GEMINI_API_KEY di file .env. Simpan kunci aktif lalu buka ulang aplikasi.',
         });
         return;
       }
@@ -1447,8 +1450,12 @@ async function startServer() {
 
   app.post('/api/refine-clip', async (req: Request, res: Response) => {
     try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({ error: 'GEMINI_API_KEY belum dikonfigurasi pada server.' });
+      const activeKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!activeKey || activeKey === 'MY_GEMINI_API_KEY') {
+        res.status(401).json({
+          error:
+            'GEMINI_API_KEY belum diisi atau masih berisi placeholder MY_GEMINI_API_KEY di file .env.',
+        });
         return;
       }
 

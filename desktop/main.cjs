@@ -1,5 +1,5 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -260,18 +260,18 @@ function ensureEnvFile(envDir) {
       fs.writeFileSync(envPath, 'GEMINI_API_KEY="MY_GEMINI_API_KEY"\n', 'utf8');
     }
   }
-  const content = fs.readFileSync(envPath, 'utf8');
+  const content = fs.readFileSync(envPath, 'utf8').replace(/^\uFEFF/, '');
   const match = content.match(/^\s*GEMINI_API_KEY\s*=\s*(.+)\s*$/m);
   const fileVal = match ? match[1].trim().replace(/^["']|["']$/g, '') : '';
   const envVal = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '');
-  const hasRealKey = Boolean(
-    (fileVal && fileVal !== 'MY_GEMINI_API_KEY') ||
-      (envVal && envVal !== 'MY_GEMINI_API_KEY')
-  );
-  return { envPath, hasRealKey };
+  const validFileKey = fileVal && fileVal !== 'MY_GEMINI_API_KEY' ? fileVal : '';
+  const validEnvKey = envVal && envVal !== 'MY_GEMINI_API_KEY' ? envVal : '';
+  const apiKey = validFileKey || validEnvKey || '';
+  const hasRealKey = Boolean(apiKey);
+  return { envPath, hasRealKey, apiKey };
 }
 
-function startBackendServer(port, envDir) {
+function startBackendServer(port, envDir, apiKey = '') {
   const serverEntry = path.join(__dirname, 'app', 'server.mjs');
   if (!fs.existsSync(serverEntry)) {
     throw new Error(
@@ -279,14 +279,19 @@ function startBackendServer(port, envDir) {
     );
   }
 
+  const childEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_ENV: 'production',
+    PORT: String(port),
+  };
+  if (apiKey) {
+    childEnv.GEMINI_API_KEY = apiKey;
+  }
+
   serverProc = spawn(process.execPath, [serverEntry], {
     cwd: envDir,
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      NODE_ENV: 'production',
-      PORT: String(port),
-    },
+    env: childEnv,
     stdio: 'ignore',
     windowsHide: true,
   });
@@ -307,45 +312,73 @@ function stopBackendServer() {
   }
 }
 
+function openEnvInEditor(envPath) {
+  if (process.platform === 'win32') {
+    const child = spawn('notepad.exe', [envPath], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } else {
+    shell.openPath(envPath).catch(() => {});
+  }
+}
+
 async function createDesktopWindow() {
   const envDir = resolveEnvDirectory();
-  const { envPath, hasRealKey } = ensureEnvFile(envDir);
+  let envState = ensureEnvFile(envDir);
   const skipMarkerPath = path.join(app.getPath('userData'), '.skip-env-prompt');
 
-  if (!hasRealKey && !fs.existsSync(skipMarkerPath)) {
-    const result = await dialog.showMessageBox({
-      type: 'info',
-      title: 'Konfigurasi API Key - AutoClip v1.0.0',
-      message: 'GEMINI_API_KEY belum diisi di file .env khusus aplikasi desktop.',
-      detail:
-        `Lokasi file .env aplikasi:\n${envPath}\n\n` +
-        'Klik "Buka File .env" untuk mengisi kunci API lalu Save (Ctrl+S) dan tutup Notepad agar tidak muncul lagi.',
-      buttons: ['Buka File .env', 'Buka AI Studio', 'Lanjut Tanpa Key'],
-      defaultId: 0,
-      cancelId: 2,
-      checkboxLabel: 'Jangan tampilkan pengingat ini lagi',
-      checkboxChecked: false,
-    });
-    if (result.checkboxChecked && result.response === 2) {
-      try {
-        fs.writeFileSync(skipMarkerPath, '1', 'utf8');
-      } catch {
-        // ignore
+  if (!envState.hasRealKey && !fs.existsSync(skipMarkerPath)) {
+    openEnvInEditor(envState.envPath);
+    let extraNote = '';
+    while (!envState.hasRealKey) {
+      const result = await dialog.showMessageBox({
+        type: 'info',
+        title: `Konfigurasi API Key - AutoClip v${app.getVersion()}`,
+        message: 'Isi GEMINI_API_KEY di Notepad yang baru dibuka.',
+        detail:
+          `${extraNote}` +
+          `Lokasi file .env:\n${envState.envPath}\n\n` +
+          '1. Ambil API Key gratis di https://aistudio.google.com/apikey\n' +
+          '2. Ganti MY_GEMINI_API_KEY di Notepad lalu tekan Ctrl+S untuk menyimpan.\n' +
+          '3. Klik "Sudah Disimpan, Buka AutoClip".',
+        buttons: ['Sudah Disimpan, Buka AutoClip', 'Buka AI Studio', 'Lanjut Tanpa Key'],
+        defaultId: 0,
+        cancelId: 2,
+        checkboxLabel: 'Jangan tampilkan pengingat ini lagi',
+        checkboxChecked: false,
+      });
+
+      if (result.response === 1) {
+        await shell.openExternal('https://aistudio.google.com/apikey');
+        openEnvInEditor(envState.envPath);
+        extraNote = '';
+        continue;
       }
-    }
-    if (result.response === 0) {
-      if (process.platform === 'win32') {
-        spawnSync('notepad.exe', [envPath], { stdio: 'ignore' });
-      } else {
-        await shell.openPath(envPath);
+
+      if (result.response === 2) {
+        if (result.checkboxChecked) {
+          try {
+            fs.writeFileSync(skipMarkerPath, '1', 'utf8');
+          } catch {
+            // ignore
+          }
+        }
+        break;
       }
-    } else if (result.response === 1) {
-      await shell.openExternal('https://aistudio.google.com/apikey');
+
+      envState = ensureEnvFile(envDir);
+      if (!envState.hasRealKey) {
+        openEnvInEditor(envState.envPath);
+        extraNote =
+          'API Key di file .env belum tersimpan atau masih berisi MY_GEMINI_API_KEY. Pastikan Anda menekan Ctrl+S di Notepad terlebih dahulu.\n\n';
+      }
     }
   }
 
   const port = await findAvailablePort(3000);
-  startBackendServer(port, envDir);
+  startBackendServer(port, envDir, envState.apiKey);
   await waitForHealth(port);
 
   mainWindow = new BrowserWindow({
