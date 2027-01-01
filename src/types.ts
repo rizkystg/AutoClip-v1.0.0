@@ -1,0 +1,97 @@
+export interface SubtitleSegment {
+  id: string;
+  start: number; // seconds relative to original video start
+  end: number;   // seconds relative to original video start
+  text: string;
+}
+
+export interface ClipItem {
+  id: string;
+  title: string;
+  hook: string;
+  startTime: number;
+  endTime: number;
+  viralScore: number;
+  category: string;
+  reason: string;
+  suggestedCaption: string;
+  hashtags: string[];
+  subtitles: SubtitleSegment[];
+  selected: boolean;
+  cropX: number; // 0 to 100 horizontal focus percentage for 9:16 crop
+}
+
+export type AspectRatioPreset = '9:16' | '1:1' | '16:9';
+
+export type FramingMode = 'cover' | 'blur-fit';
+
+export type SubtitleStylePreset = 'classic' | 'amber' | 'card' | 'minimal';
+
+export type DurationTarget = 'dynamic' | '15-30' | '30-60' | '60-90';
+
+export type OutputLanguage = 'id' | 'source' | 'en';
+
+export type ClipTone = 'edukatif' | 'provokatif' | 'santai' | 'profesional';
+
+export interface AnalysisOptions {
+  durationTarget: DurationTarget;
+  maxClips: number;
+  language: OutputLanguage;
+  focusPrompt: string;
+}
+
+export interface KeyframeInput {
+  timestamp: number;
+  mimeType: string;
+  data: string; // base64 without data URL prefix
+}
+
+export type ExportFormat = 'mp4' | 'mov' | 'mkv' | 'webm';
+
+export type ExportResolution = 'source' | '1080p' | '720p';
+
+export type ExportQuality = 'max' | 'high' | 'balanced';
+
+export type ExportFps = 'source' | 30 | 60;
+
+export type ExportEncoder = 'auto' | 'nvenc' | 'amf' | 'qsv' | 'cpu';
+
+export interface EncoderCapability {
+  id: Exclude<ExportEncoder, 'auto'>;
+  label: string;
+  vendor: string;
+  codec: string;
+  available: boolean;
+  reason?: string;
+}
+
+export interface ExportSettings {
+  format: ExportFormat;
+  resolution: ExportResolution;
+  quality: ExportQuality;
+  fps: ExportFps;
+  encoder: ExportEncoder;
+}
+
+export interface ExportJobState {
+  status: 'idle' | 'uploading' | 'rendering' | 'converting' | 'done' | 'error';
+  progress: number; // 0 - 100
+  statusText?: string;
+  downloadUrl?: string;
+  fileName?: string;
+  format?: ExportFormat;
+  encoderUsed?: string;
+  fallbackNotice?: string;
+  error?: string;
+  sizeBytes?: number;
+}
+
+export interface SavedProjectMeta {
+  id: string;
+  fileName: string;
+  duration: number;
+  width: number;
+  height: number;
+  updatedAt: string;
+  clips: ClipItem[];
+}

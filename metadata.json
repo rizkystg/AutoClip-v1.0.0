@@ -1,0 +1,6 @@
+{
+  "name": "KlipOtomatis",
+  "description": "Studio auto clipper otomatis untuk mendeteksi momen terbaik dari video panjang, membuat subtitle dinamis, dan memotong klip 9:16 siap tayang.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1398 @@
+import 'dotenv/config';
+import express, { Request, Response } from 'express';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import crypto from 'crypto';
+import { spawn, spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import {
+  buildAssSubtitleContent,
+  buildDirectRenderArgs,
+  detectHardwareEncoders,
+  probeVideoFile,
+  type EncoderPreference,
+  type VideoProbeInfo,
+} from './serverVideoEngine.ts';
+import { buildStandaloneZipBuffer } from './serverZip.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Shared server-side Gemini client
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const clipResponseSchema = {
+  type: 'object',
+  properties: {
+    summary: {
+      type: 'string',
+      description: 'Ringkasan singkat isi video dalam 1-2 kalimat.',
+    },
+    clips: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          title: {
+            type: 'string',
+            description: 'Judul klip pendek yang kuat, spesifik, maksimal 8 kata.',
+          },
+          hook: {
+            type: 'string',
+            description: 'Kalimat pembuka 3 detik pertama yang membuat penonton berhenti scroll.',
+          },
+          startTime: {
+            type: 'number',
+            description: 'Waktu mulai klip dalam detik (angka >= 0).',
+          },
+          endTime: {
+            type: 'number',
+            description: 'Waktu selesai klip dalam detik (harus lebih besar dari startTime).',
+          },
+          viralScore: {
+            type: 'number',
+            description: 'Skor potensi retensi dan daya tarik klip dari 60 sampai 99.',
+          },
+          category: {
+            type: 'string',
+            description: 'Kategori momen, misalnya Insight, Cerita, Opini, Tips, atau Lucu.',
+          },
+          reason: {
+            type: 'string',
+            description: 'Alasan singkat mengapa segmen ini menarik dijadikan klip pendek.',
+          },
+          suggestedCaption: {
+            type: 'string',
+            description: 'Caption siap unggah untuk TikTok/Reels/Shorts.',
+          },
+          hashtags: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '3 sampai 5 tagar relevan tanpa spasi.',
+          },
+          subtitles: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                start: { type: 'number', description: 'Waktu mulai baris subtitle (detik absolut pada video).' },
+                end: { type: 'number', description: 'Waktu selesai baris subtitle (detik absolut pada video).' },
+                text: { type: 'string', description: 'Teks subtitle pendek 4-8 kata per baris.' },
+              },
+              required: ['start', 'end', 'text'],
+            },
+          },
+        },
+        required: [
+          'title',
+          'hook',
+          'startTime',
+          'endTime',
+          'viralScore',
+          'category',
+          'reason',
+          'suggestedCaption',
+          'hashtags',
+          'subtitles',
+        ],
+      },
+    },
+  },
+  required: ['summary', 'clips'],
+};
+
+const refineResponseSchema = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    hook: { type: 'string' },
+    suggestedCaption: { type: 'string' },
+    hashtags: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+  },
+  required: ['title', 'hook', 'suggestedCaption', 'hashtags'],
+};
+
+function formatApiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(raw)) {
+    return {
+      status: 403,
+      message: 'Kunci API Gemini belum aktif atau tidak valid. Silakan periksa di panel Settings > Secrets.',
+    };
+  }
+  if (/RESOURCE_EXHAUSTED|quota|429/i.test(raw)) {
+    return {
+      status: 429,
+      message: 'Kuota API sedang penuh (429). Tunggu beberapa saat atau gunakan kunci API dengan kuota lebih tinggi di Settings > Secrets.',
+    };
+  }
+  return {
+    status: 500,
+    message: raw || 'Terjadi gangguan saat memproses video dengan Gemini.',
+  };
+}
+
+function getDurationRangeText(target: string): string {
+  if (target === 'dynamic') return 'bervariasi secara dinamis (12–20 detik untuk aksi cepat/kill/reaksi, 25–45 detik untuk clutch/cerita utuh, sesekali 45–60 detik untuk alur penting)';
+  if (target === '15-30') return '15 hingga 30 detik';
+  if (target === '60-90') return '60 hingga 90 detik';
+  return '30 hingga 60 detik';
+}
+
+function getLanguageInstruction(language: string): string {
+  if (language === 'en') return 'Tulis judul, hook, alasan, caption, dan subtitle dalam Bahasa Inggris.';
+  if (language === 'source') return 'Ikuti bahasa asli dari audio/transkrip video.';
+  return 'Tulis judul, hook, alasan, caption, tagar, dan subtitle dalam Bahasa Indonesia yang natural dan ringkas.';
+}
+
+function sanitizeClips(rawClips: unknown[], duration: number) {
+  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 60;
+  return rawClips
+    .map((item: any, idx: number) => {
+      const startRaw = Number(item?.startTime);
+      const endRaw = Number(item?.endTime);
+      let start = Number.isFinite(startRaw) ? Math.max(0, Math.min(startRaw, safeDuration - 2)) : 0;
+      let end = Number.isFinite(endRaw) ? Math.max(start + 2, Math.min(endRaw, safeDuration)) : Math.min(start + 25, safeDuration);
+
+      if (safeDuration <= 5) {
+        start = 0;
+        end = safeDuration;
+      }
+
+      const rawSubs = Array.isArray(item?.subtitles) ? item.subtitles : [];
+      const subtitles = rawSubs
+        .map((sub: any, sIdx: number) => {
+          const sStart = Number(sub?.start);
+          const sEnd = Number(sub?.end);
+          const text = String(sub?.text ?? '').trim();
+          if (!text) return null;
+          const clampedStart = Number.isFinite(sStart) ? Math.max(start, Math.min(sStart, end - 0.3)) : start + sIdx * 2;
+          const clampedEnd = Number.isFinite(sEnd) ? Math.max(clampedStart + 0.4, Math.min(sEnd, end)) : Math.min(clampedStart + 2.5, end);
+          return {
+            id: `sub-${idx}-${sIdx}-${Date.now()}`,
+            start: Number(clampedStart.toFixed(2)),
+            end: Number(clampedEnd.toFixed(2)),
+            text,
+          };
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => a.start - b.start);
+
+      const hashtags = Array.isArray(item?.hashtags)
+        ? item.hashtags
+            .map((h: any) => String(h).trim())
+            .filter(Boolean)
+            .map((h: string) => (h.startsWith('#') ? h : `#${h.replace(/\s+/g, '')}`))
+            .slice(0, 6)
+        : [];
+
+      const rawScore = Number(item?.viralScore);
+      const viralScore = Number.isFinite(rawScore) ? Math.max(1, Math.min(99, Math.round(rawScore))) : 80;
+
+      return {
+        id: `clip-${idx + 1}-${Date.now()}`,
+        title: String(item?.title || `Klip ${idx + 1}`).trim(),
+        hook: String(item?.hook || '').trim(),
+        startTime: Number(start.toFixed(1)),
+        endTime: Number(end.toFixed(1)),
+        viralScore,
+        category: String(item?.category || 'Sorotan').trim(),
+        reason: String(item?.reason || '').trim(),
+        suggestedCaption: String(item?.suggestedCaption || '').trim(),
+        hashtags,
+        subtitles,
+        selected: idx < 5,
+        cropX: 50,
+      };
+    })
+    .sort((a, b) => b.viralScore - a.viralScore);
+}
+
+function deduplicateOverlappingClips<T extends { startTime: number; endTime: number }>(
+  clips: T[],
+  maxCount: number
+): T[] {
+  const kept: T[] = [];
+  for (const cand of clips) {
+    const candLen = Math.max(0.5, cand.endTime - cand.startTime);
+    const heavilyOverlaps = kept.some((k) => {
+      const kLen = Math.max(0.5, k.endTime - k.startTime);
+      const overlap = Math.max(0, Math.min(cand.endTime, k.endTime) - Math.max(cand.startTime, k.startTime));
+      const minLen = Math.min(candLen, kLen);
+      return overlap / minLen > 0.55;
+    });
+    if (!heavilyOverlaps) {
+      kept.push(cand);
+    }
+    if (kept.length >= maxCount) break;
+  }
+  return kept.map((c, idx) => ({ ...c, selected: idx < 5 }));
+}
+
+const FORMAT_ALLOWLIST = new Set(['mp4', 'mov', 'mkv', 'webm']);
+const QUALITY_ALLOWLIST = new Set(['max', 'high', 'balanced']);
+
+function checkFfmpegAvailable(): boolean {
+  try {
+    const res = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+const ffmpegAvailable = checkFfmpegAvailable();
+
+function getFormatContentType(format: string): string {
+  switch (format) {
+    case 'mp4':
+      return 'video/mp4';
+    case 'mov':
+      return 'video/quicktime';
+    case 'mkv':
+      return 'video/x-matroska';
+    default:
+      return 'video/webm';
+  }
+}
+
+function buildFfmpegArgs(
+  inputPath: string,
+  outputPath: string,
+  format: string,
+  quality: string,
+  fps: number
+): string[] {
+  const safeFps = fps === 60 ? 60 : 30;
+
+  if (format === 'webm') {
+    const crf = quality === 'max' ? '18' : quality === 'high' ? '23' : '28';
+    return [
+      '-y',
+      '-fflags', '+genpts',
+      '-err_detect', 'ignore_err',
+      '-i', inputPath,
+      '-map', '0:v:0',
+      '-map', '0:a:0?',
+      '-vsync', 'cfr',
+      '-r', String(safeFps),
+      '-c:v', 'libvpx-vp9',
+      '-crf', crf,
+      '-b:v', '0',
+      '-row-mt', '1',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'libopus',
+      '-b:a', '192k',
+      outputPath,
+    ];
+  }
+
+  // H.264 + AAC for mp4, mov, mkv (highest compatibility and sharp output)
+  const crf = quality === 'max' ? '16' : quality === 'high' ? '18' : '22';
+  const preset = quality === 'max' ? 'fast' : quality === 'high' ? 'faster' : 'veryfast';
+  const audioBitrate = quality === 'max' ? '256k' : quality === 'high' ? '192k' : '160k';
+
+  const args = [
+    '-y',
+    '-fflags', '+genpts',
+    '-err_detect', 'ignore_err',
+    '-i', inputPath,
+    '-map', '0:v:0',
+    '-map', '0:a:0?',
+    '-vsync', 'cfr',
+    '-r', String(safeFps),
+    '-c:v', 'libx264',
+    '-preset', preset,
+    '-crf', crf,
+    '-pix_fmt', 'yuv420p',
+    '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+    '-c:a', 'aac',
+    '-b:a', audioBitrate,
+    '-ar', '48000',
+  ];
+
+  if (format === 'mp4' || format === 'mov') {
+    args.push('-movflags', '+faststart');
+  }
+
+  args.push(outputPath);
+  return args;
+}
+
+function safeUnlink(filePath: string) {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+function sanitizeUploadId(raw: unknown): string | null {
+  const s = String(raw || '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(s)) return null;
+  return s;
+}
+
+const activeChunkUploads = new Map<string, { path: string; createdAt: number; bytes: number }>();
+
+interface StoredSource {
+  path: string;
+  ext: string;
+  createdAt: number;
+  bytes: number;
+  probe?: VideoProbeInfo;
+}
+
+interface RenderJob {
+  id: string;
+  status: 'rendering' | 'done' | 'error' | 'cancelled';
+  progress: number;
+  outputPath: string;
+  assPath?: string;
+  fileName: string;
+  format: 'mp4' | 'mov' | 'mkv' | 'webm';
+  encoderUsed?: string;
+  encoderCodec?: string;
+  fallbackNotice?: string;
+  sizeBytes?: number;
+  error?: string;
+  createdAt: number;
+  proc?: ReturnType<typeof spawn>;
+}
+
+const storedSources = new Map<string, StoredSource>();
+const renderJobs = new Map<string, RenderJob>();
+
+function cleanupStaleUploads() {
+  const now = Date.now();
+  for (const [id, info] of activeChunkUploads.entries()) {
+    if (now - info.createdAt > 15 * 60 * 1000) {
+      safeUnlink(info.path);
+      activeChunkUploads.delete(id);
+    }
+  }
+  for (const [id, src] of storedSources.entries()) {
+    if (now - src.createdAt > 2 * 60 * 60 * 1000) {
+      safeUnlink(src.path);
+      storedSources.delete(id);
+    }
+  }
+  for (const [id, job] of renderJobs.entries()) {
+    if (now - job.createdAt > 30 * 60 * 1000 && job.status !== 'rendering') {
+      safeUnlink(job.outputPath);
+      if (job.assPath) safeUnlink(job.assPath);
+      renderJobs.delete(id);
+    }
+  }
+}
+
+function getSafeVideoExt(rawName: unknown): string {
+  const ext = path.extname(String(rawName || '')).toLowerCase();
+  if (['.mp4', '.mov', '.webm', '.mkv', '.m4v'].includes(ext)) return ext;
+  return '.mp4';
+}
+
+async function runFfmpegAndSend(
+  inputPath: string,
+  outputPath: string,
+  format: string,
+  quality: string,
+  fps: number,
+  rawFileName: string,
+  res: Response
+) {
+  const ffmpegArgs = buildFfmpegArgs(inputPath, outputPath, format, quality, fps);
+
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderrTail = '';
+
+    proc.stderr.on('data', (d: Buffer) => {
+      stderrTail = (stderrTail + d.toString()).slice(-1800);
+    });
+
+    // Listen on `res` close (NOT `req` close, which fires right after request body finishes in Node 20+)
+    const onClientAbort = () => {
+      if (!res.writableEnded && proc.exitCode === null) {
+        proc.kill('SIGTERM');
+      }
+    };
+    res.on('close', onClientAbort);
+
+    proc.on('error', (err) => {
+      res.off('close', onClientAbort);
+      reject(err);
+    });
+
+    proc.on('close', (code) => {
+      res.off('close', onClientAbort);
+      if (code === 0 && fs.existsSync(outputPath)) {
+        resolve();
+      } else {
+        reject(new Error(stderrTail.trim() || `Konversi FFmpeg gagal (kode ${code}).`));
+      }
+    });
+  });
+
+  const stat = fs.statSync(outputPath);
+  const outputName = `${rawFileName}.${format}`;
+
+  res.setHeader('Content-Type', getFormatContentType(format));
+  res.setHeader('Content-Length', String(stat.size));
+  res.setHeader('Content-Disposition', `attachment; filename="${outputName}"`);
+  res.setHeader('X-Export-Filename', outputName);
+
+  await new Promise<void>((resolve, reject) => {
+    const readStream = fs.createReadStream(outputPath);
+    readStream.pipe(res);
+    readStream.on('end', () => resolve());
+    readStream.on('error', reject);
+  });
+}
+
+async function startServer() {
+  const app = express();
+
+  // Chunked binary upload endpoint (bypasses Cloud Run 32 MiB single-request body limit)
+  app.post('/api/convert-export/chunk', async (req: Request, res: Response) => {
+    cleanupStaleUploads();
+    if (!ffmpegAvailable) {
+      res.status(501).json({
+        error: 'Konversi format lanjutan (FFmpeg) belum tersedia di server ini. Gunakan format WebM.',
+      });
+      return;
+    }
+
+    const uploadId = sanitizeUploadId(req.query.uploadId);
+    if (!uploadId) {
+      res.status(400).json({ error: 'ID unggahan tidak valid.' });
+      return;
+    }
+
+    const existing = activeChunkUploads.get(uploadId);
+    const inputPath = existing?.path ?? path.join(os.tmpdir(), `klip-chunk-${uploadId}.webm`);
+    let chunkBytes = 0;
+    const maxTotalBytes = 400 * 1024 * 1024;
+    const currentTotal = existing?.bytes ?? 0;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const writeStream = fs.createWriteStream(inputPath, { flags: existing ? 'a' : 'w' });
+        req.on('data', (chunk: Buffer) => {
+          chunkBytes += chunk.length;
+          if (currentTotal + chunkBytes > maxTotalBytes) {
+            writeStream.destroy();
+            req.destroy();
+            reject(new Error('Ukuran rekaman sementara melebihi batas 400 MB.'));
+          }
+        });
+        req.pipe(writeStream);
+        writeStream.on('finish', () => resolve());
+        writeStream.on('error', reject);
+        req.on('error', reject);
+      });
+
+      activeChunkUploads.set(uploadId, {
+        path: inputPath,
+        createdAt: Date.now(),
+        bytes: currentTotal + chunkBytes,
+      });
+
+      res.json({ ok: true, bytes: currentTotal + chunkBytes });
+    } catch (err) {
+      console.error('[convert-export/chunk]', err);
+      safeUnlink(inputPath);
+      activeChunkUploads.delete(uploadId);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Gagal mengirim potongan video ke server.',
+        });
+      }
+    }
+  });
+
+  app.post('/api/convert-export/finish', async (req: Request, res: Response) => {
+    if (!ffmpegAvailable) {
+      res.status(501).json({
+        error: 'Konversi format lanjutan (FFmpeg) belum tersedia di server ini. Gunakan format WebM.',
+      });
+      return;
+    }
+
+    const uploadId = sanitizeUploadId(req.query.uploadId);
+    if (!uploadId) {
+      res.status(400).json({ error: 'ID unggahan tidak valid.' });
+      return;
+    }
+
+    const entry = activeChunkUploads.get(uploadId);
+    if (!entry || !fs.existsSync(entry.path)) {
+      res.status(404).json({ error: 'Data sementara video tidak ditemukan. Silakan ekspor ulang.' });
+      return;
+    }
+
+    const formatRaw = String(req.query.format || 'mp4').toLowerCase();
+    const qualityRaw = String(req.query.quality || 'high').toLowerCase();
+    const fpsRaw = Number(req.query.fps) === 60 ? 60 : 30;
+    const rawFileName =
+      String(req.query.fileName || 'klip').replace(/[^a-zA-Z0-9-_]/g, '-').slice(0, 64) || 'klip';
+
+    const format = FORMAT_ALLOWLIST.has(formatRaw) ? formatRaw : 'mp4';
+    const quality = QUALITY_ALLOWLIST.has(qualityRaw) ? qualityRaw : 'high';
+    const outputPath = path.join(os.tmpdir(), `klip-out-${uploadId}.${format}`);
+
+    try {
+      await runFfmpegAndSend(entry.path, outputPath, format, quality, fpsRaw, rawFileName, res);
+    } catch (err) {
+      console.error('[convert-export/finish]', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Gagal mengonversi format video.',
+        });
+      }
+    } finally {
+      safeUnlink(entry.path);
+      safeUnlink(outputPath);
+      activeChunkUploads.delete(uploadId);
+    }
+  });
+
+  // Streaming single-request binary endpoint (for small clips / direct API callers)
+  app.post('/api/convert-export', async (req: Request, res: Response) => {
+    if (!ffmpegAvailable) {
+      res.status(501).json({
+        error: 'Konversi format lanjutan (FFmpeg) belum tersedia di server ini. Gunakan format WebM.',
+      });
+      return;
+    }
+
+    const formatRaw = String(req.query.format || 'mp4').toLowerCase();
+    const qualityRaw = String(req.query.quality || 'high').toLowerCase();
+    const fpsRaw = Number(req.query.fps) === 60 ? 60 : 30;
+    const rawFileName =
+      String(req.query.fileName || 'klip').replace(/[^a-zA-Z0-9-_]/g, '-').slice(0, 64) || 'klip';
+
+    const format = FORMAT_ALLOWLIST.has(formatRaw) ? formatRaw : 'mp4';
+    const quality = QUALITY_ALLOWLIST.has(qualityRaw) ? qualityRaw : 'high';
+
+    const id = crypto.randomBytes(8).toString('hex');
+    const tmpDir = os.tmpdir();
+    const inputPath = path.join(tmpDir, `klip-in-${id}.webm`);
+    const outputPath = path.join(tmpDir, `klip-out-${id}.${format}`);
+    const maxBytes = 350 * 1024 * 1024;
+
+    let receivedBytes = 0;
+    let aborted = false;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const writeStream = fs.createWriteStream(inputPath);
+        req.on('data', (chunk: Buffer) => {
+          receivedBytes += chunk.length;
+          if (receivedBytes > maxBytes) {
+            aborted = true;
+            writeStream.destroy();
+            req.destroy();
+            reject(new Error('Ukuran rekaman sementara melebihi batas 350 MB.'));
+          }
+        });
+        req.pipe(writeStream);
+        writeStream.on('finish', () => resolve());
+        writeStream.on('error', reject);
+        req.on('error', reject);
+      });
+
+      if (aborted || receivedBytes < 100) {
+        if (!res.headersSent) {
+          res.status(400).json({ error: 'Data video tidak lengkap untuk dikonversi.' });
+        }
+        return;
+      }
+
+      await runFfmpegAndSend(inputPath, outputPath, format, quality, fpsRaw, rawFileName, res);
+    } catch (err) {
+      console.error('[convert-export]', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Gagal mengonversi format video.',
+        });
+      }
+    } finally {
+      safeUnlink(inputPath);
+      safeUnlink(outputPath);
+    }
+  });
+
+  // Direct source video chunk upload (uploaded once, reused across all clip exports!)
+  app.post('/api/source-upload/chunk', async (req: Request, res: Response) => {
+    cleanupStaleUploads();
+    if (!ffmpegAvailable) {
+      res.status(501).json({ error: 'FFmpeg tidak tersedia di server.' });
+      return;
+    }
+
+    const sourceId = sanitizeUploadId(req.query.sourceId);
+    if (!sourceId) {
+      res.status(400).json({ error: 'sourceId tidak valid.' });
+      return;
+    }
+
+    const existing = storedSources.get(sourceId);
+    const ext = existing?.ext ?? getSafeVideoExt(req.query.fileName);
+    const filePath = existing?.path ?? path.join(os.tmpdir(), `klip-src-${sourceId}${ext}`);
+    const currentTotal = existing?.bytes ?? 0;
+    const rawOffset = req.query.offset !== undefined ? Number(req.query.offset) : currentTotal;
+    const writeOffset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : currentTotal;
+    const maxSourceBytes = 10 * 1024 * 1024 * 1024; // 10 GB guard
+    const maxChunkBytes = 24 * 1024 * 1024; // 24 MB per-chunk guard
+
+    // Reject before writing if already beyond limit or disk space is critically low
+    if (writeOffset >= maxSourceBytes) {
+      safeUnlink(filePath);
+      storedSources.delete(sourceId);
+      res.status(413).json({
+        error: 'Ukuran video sumber melebihi batas maksimum 10 GB.',
+      });
+      return;
+    }
+
+    try {
+      const statFs = (fs as unknown as { statfsSync?: (p: string) => { bavail: number; bsize: number } }).statfsSync;
+      if (typeof statFs === 'function') {
+        const info = statFs(os.tmpdir());
+        const freeBytes = info.bavail * info.bsize;
+        if (freeBytes < 256 * 1024 * 1024) {
+          safeUnlink(filePath);
+          storedSources.delete(sourceId);
+          res.status(507).json({
+            error: 'Ruang penyimpanan sementara server hampir penuh. Coba hapus file lama atau gunakan resolusi/durasi lebih kecil.',
+          });
+          return;
+        }
+      }
+    } catch {
+      // Skip free-space check if unsupported by platform
+    }
+
+    let chunkBytes = 0;
+    let limitStatus = 0;
+    let limitMessage = '';
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const fileExists = fs.existsSync(filePath);
+        const writeStream = fileExists && writeOffset < currentTotal
+          ? fs.createWriteStream(filePath, { flags: 'r+', start: writeOffset })
+          : fs.createWriteStream(filePath, { flags: fileExists ? 'a' : 'w' });
+
+        req.on('data', (chunk: Buffer) => {
+          chunkBytes += chunk.length;
+          if (chunkBytes > maxChunkBytes) {
+            limitStatus = 413;
+            limitMessage = 'Ukuran satu potongan unggahan terlalu besar.';
+            req.unpipe(writeStream);
+            writeStream.destroy();
+            req.resume();
+            reject(new Error(limitMessage));
+          } else if (writeOffset + chunkBytes > maxSourceBytes) {
+            limitStatus = 413;
+            limitMessage = 'Ukuran video sumber melebihi batas maksimum 10 GB.';
+            req.unpipe(writeStream);
+            writeStream.destroy();
+            req.resume();
+            reject(new Error(limitMessage));
+          }
+        });
+        req.pipe(writeStream);
+        writeStream.on('finish', () => resolve());
+        writeStream.on('error', reject);
+        req.on('error', reject);
+      });
+
+      const nextTotal = Math.max(currentTotal, writeOffset + chunkBytes);
+      storedSources.set(sourceId, {
+        path: filePath,
+        ext,
+        createdAt: Date.now(),
+        bytes: nextTotal,
+      });
+
+      res.json({ ok: true, sourceId, bytes: nextTotal });
+    } catch (err) {
+      safeUnlink(filePath);
+      storedSources.delete(sourceId);
+      if (limitStatus > 0) {
+        if (!res.headersSent) {
+          res.status(limitStatus).json({ error: limitMessage });
+        }
+        return;
+      }
+      console.error('[source-upload/chunk]', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Gagal mengunggah potongan video sumber.',
+        });
+      }
+    }
+  });
+
+  app.post('/api/source-upload/cancel', (req: Request, res: Response) => {
+    const sourceId = sanitizeUploadId(req.query.sourceId);
+    if (sourceId) {
+      const existing = storedSources.get(sourceId);
+      if (existing) {
+        safeUnlink(existing.path);
+        storedSources.delete(sourceId);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/source-upload/complete', (req: Request, res: Response) => {
+    const sourceId = sanitizeUploadId(req.query.sourceId);
+    if (!sourceId) {
+      res.status(400).json({ error: 'sourceId tidak valid.' });
+      return;
+    }
+
+    const src = storedSources.get(sourceId);
+    if (!src || !fs.existsSync(src.path)) {
+      res.status(404).json({ error: 'File video sumber tidak ditemukan di server.' });
+      return;
+    }
+
+    const probe = probeVideoFile(src.path);
+    src.probe = probe;
+    src.createdAt = Date.now();
+
+    res.json({ ok: true, sourceId, probe });
+  });
+
+  app.use(express.json({ limit: '60mb' }));
+
+  // Start direct single-pass FFmpeg clip render job (native 60fps & full original quality!)
+  app.post('/api/render-clip/start', (req: Request, res: Response) => {
+    cleanupStaleUploads();
+    if (!ffmpegAvailable) {
+      res.status(501).json({ error: 'FFmpeg tidak tersedia di server.' });
+      return;
+    }
+
+    const {
+      sourceId,
+      startTime,
+      endTime,
+      aspectRatio = '9:16',
+      framingMode = 'blur-fit',
+      cropX = 50,
+      subtitles = [],
+      subtitleStyle = 'amber',
+      burnSubtitles = true,
+      exportSettings = {},
+      baseName = 'klip',
+    } = req.body ?? {};
+
+    const safeSourceId = sanitizeUploadId(sourceId);
+    if (!safeSourceId) {
+      res.status(400).json({ error: 'sourceId tidak valid.' });
+      return;
+    }
+
+    const src = storedSources.get(safeSourceId);
+    if (!src || !fs.existsSync(src.path)) {
+      res.status(404).json({ error: 'Sumber video belum diunggah atau telah kedaluwarsa.' });
+      return;
+    }
+
+    const probe = src.probe ?? probeVideoFile(src.path);
+    src.probe = probe;
+    src.createdAt = Date.now();
+
+    const rawFormat = String(exportSettings.format || 'mp4').toLowerCase();
+    const format = (['mp4', 'mov', 'mkv', 'webm'].includes(rawFormat)
+      ? rawFormat
+      : 'mp4') as 'mp4' | 'mov' | 'mkv' | 'webm';
+    const rawRes = String(exportSettings.resolution || 'source');
+    const resolution = (['source', '1080p', '720p'].includes(rawRes)
+      ? rawRes
+      : 'source') as 'source' | '1080p' | '720p';
+    const rawQuality = String(exportSettings.quality || 'high');
+    const quality = (['max', 'high', 'balanced'].includes(rawQuality)
+      ? rawQuality
+      : 'high') as 'max' | 'high' | 'balanced';
+    const rawFps = exportSettings.fps;
+    const fps: 'source' | 30 | 60 = rawFps === 60 ? 60 : rawFps === 30 ? 30 : 'source';
+    const rawEncoder = String(exportSettings.encoder || 'auto').toLowerCase();
+    const encoder: EncoderPreference = (['auto', 'nvenc', 'amf', 'qsv', 'cpu'].includes(rawEncoder)
+      ? rawEncoder
+      : 'auto') as EncoderPreference;
+
+    const safeAspect = (['9:16', '1:1', '16:9'].includes(aspectRatio)
+      ? aspectRatio
+      : '9:16') as '9:16' | '1:1' | '16:9';
+    const safeFraming = framingMode === 'cover' ? 'cover' : 'blur-fit';
+
+    const safeStart = Math.max(0, Number(startTime) || 0);
+    const maxDur = probe.duration > 0 ? probe.duration : safeStart + 600;
+    const safeEnd = Math.min(maxDur, Math.max(safeStart + 0.5, Number(endTime) || safeStart + 10));
+    const clipDurSec = Math.max(0.5, safeEnd - safeStart);
+
+    const jobId = crypto.randomBytes(10).toString('hex');
+    const safeBase =
+      String(baseName || 'klip').replace(/[^a-zA-Z0-9-_]/g, '-').slice(0, 64) || 'klip';
+    const outputPath = path.join(os.tmpdir(), `klip-render-${jobId}.${format}`);
+
+    const activeSubs = Array.isArray(subtitles)
+      ? subtitles.filter((s: any) => s && s.end > safeStart && s.start < safeEnd && String(s.text || '').trim())
+      : [];
+
+    // Pre-calculate output dimensions for ASS vector subtitles
+    const prelimArgs = buildDirectRenderArgs({
+      inputPath: src.path,
+      outputPath,
+      startTime: safeStart,
+      endTime: safeEnd,
+      aspectRatio: safeAspect,
+      framingMode: safeFraming,
+      cropX: Number(cropX) || 50,
+      format,
+      resolution,
+      quality,
+      fps,
+      encoder,
+      probe,
+    });
+
+    let assPath: string | undefined;
+    if (burnSubtitles && activeSubs.length > 0) {
+      assPath = path.join(os.tmpdir(), `klip-sub-${jobId}.ass`);
+      const assContent = buildAssSubtitleContent(
+        activeSubs,
+        safeStart,
+        safeEnd,
+        prelimArgs.outWidth,
+        prelimArgs.outHeight,
+        String(subtitleStyle || 'amber')
+      );
+      fs.writeFileSync(assPath, assContent, 'utf8');
+    }
+
+    const renderPlan = buildDirectRenderArgs({
+      inputPath: src.path,
+      outputPath,
+      assPath,
+      startTime: safeStart,
+      endTime: safeEnd,
+      aspectRatio: safeAspect,
+      framingMode: safeFraming,
+      cropX: Number(cropX) || 50,
+      format,
+      resolution,
+      quality,
+      fps,
+      encoder,
+      probe,
+    });
+
+    const { outWidth, outHeight, targetFps } = renderPlan;
+    const finalFileName = `${safeBase}-${safeAspect.replace(':', 'x')}-${outWidth}x${outHeight}.${format}`;
+
+    const job: RenderJob = {
+      id: jobId,
+      status: 'rendering',
+      progress: 1,
+      outputPath,
+      assPath,
+      fileName: finalFileName,
+      format,
+      encoderUsed: renderPlan.encoderLabel,
+      encoderCodec: renderPlan.encoderCodec,
+      fallbackNotice: renderPlan.fallbackNotice,
+      createdAt: Date.now(),
+    };
+    renderJobs.set(jobId, job);
+
+    const totalUs = clipDurSec * 1_000_000;
+
+    const launchFfmpegPass = (plan: ReturnType<typeof buildDirectRenderArgs>, allowCpuRetry: boolean) => {
+      const proc = spawn('ffmpeg', plan.args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      job.proc = proc;
+
+      let stderrTail = '';
+      let stdoutBuf = '';
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString();
+        const lines = stdoutBuf.split('\n');
+        stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed.startsWith('out_time_us=')) {
+            const val = Number(trimmed.slice('out_time_us='.length));
+            if (Number.isFinite(val) && val >= 0) {
+              job.progress = Math.max(1, Math.min(98, Math.round((val / totalUs) * 98)));
+            }
+          } else if (trimmed.startsWith('out_time_ms=')) {
+            const val = Number(trimmed.slice('out_time_ms='.length));
+            if (Number.isFinite(val) && val >= 0) {
+              job.progress = Math.max(1, Math.min(98, Math.round((val / totalUs) * 98)));
+            }
+          } else if (trimmed === 'progress=end') {
+            job.progress = 99;
+          }
+        }
+      });
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString()).slice(-1800);
+      });
+
+      proc.on('error', (err) => {
+        if (job.status === 'cancelled') return;
+        if (allowCpuRetry && plan.encoderId !== 'cpu') {
+          safeUnlink(outputPath);
+          const cpuPlan = buildDirectRenderArgs({
+            inputPath: src.path,
+            outputPath,
+            assPath,
+            startTime: safeStart,
+            endTime: safeEnd,
+            aspectRatio: safeAspect,
+            framingMode: safeFraming,
+            cropX: Number(cropX) || 50,
+            format,
+            resolution,
+            quality,
+            fps,
+            encoder: 'cpu',
+            probe,
+          });
+          job.progress = 1;
+          job.encoderUsed = cpuPlan.encoderLabel;
+          job.encoderCodec = cpuPlan.encoderCodec;
+          job.fallbackNotice = `${plan.encoderLabel} gagal dijalankan saat render — otomatis dialihkan ke ${cpuPlan.encoderLabel}.`;
+          launchFfmpegPass(cpuPlan, false);
+          return;
+        }
+        job.status = 'error';
+        job.error = err.message;
+        if (assPath) safeUnlink(assPath);
+        safeUnlink(outputPath);
+      });
+
+      proc.on('close', (code) => {
+        job.proc = undefined;
+        if (job.status === 'cancelled') {
+          if (assPath) safeUnlink(assPath);
+          safeUnlink(outputPath);
+          return;
+        }
+        if (code === 0 && fs.existsSync(outputPath)) {
+          if (assPath) safeUnlink(assPath);
+          const st = fs.statSync(outputPath);
+          job.status = 'done';
+          job.progress = 100;
+          job.sizeBytes = st.size;
+          return;
+        }
+        if (allowCpuRetry && plan.encoderId !== 'cpu') {
+          safeUnlink(outputPath);
+          const cpuPlan = buildDirectRenderArgs({
+            inputPath: src.path,
+            outputPath,
+            assPath,
+            startTime: safeStart,
+            endTime: safeEnd,
+            aspectRatio: safeAspect,
+            framingMode: safeFraming,
+            cropX: Number(cropX) || 50,
+            format,
+            resolution,
+            quality,
+            fps,
+            encoder: 'cpu',
+            probe,
+          });
+          job.progress = 1;
+          job.encoderUsed = cpuPlan.encoderLabel;
+          job.encoderCodec = cpuPlan.encoderCodec;
+          job.fallbackNotice = `${plan.encoderLabel} mengalami kendala driver saat render — otomatis dialihkan ke ${cpuPlan.encoderLabel}.`;
+          launchFfmpegPass(cpuPlan, false);
+          return;
+        }
+        if (assPath) safeUnlink(assPath);
+        job.status = 'error';
+        job.error = stderrTail.trim() || `FFmpeg gagal merender klip (kode ${code}).`;
+        safeUnlink(outputPath);
+      });
+    };
+
+    launchFfmpegPass(renderPlan, renderPlan.encoderId !== 'cpu');
+
+    res.json({
+      ok: true,
+      jobId,
+      fileName: finalFileName,
+      outWidth,
+      outHeight,
+      targetFps,
+      encoderUsed: job.encoderUsed,
+      encoderCodec: job.encoderCodec,
+      fallbackNotice: job.fallbackNotice,
+    });
+  });
+
+  app.get('/api/render-clip/status/:jobId', (req: Request, res: Response) => {
+    const job = renderJobs.get(String(req.params.jobId || ''));
+    if (!job) {
+      res.status(404).json({ error: 'Status render tidak ditemukan.' });
+      return;
+    }
+    res.json({
+      status: job.status,
+      progress: job.progress,
+      fileName: job.fileName,
+      format: job.format,
+      encoderUsed: job.encoderUsed,
+      encoderCodec: job.encoderCodec,
+      fallbackNotice: job.fallbackNotice,
+      sizeBytes: job.sizeBytes,
+      error: job.error,
+    });
+  });
+
+  app.get('/api/render-clip/file/:jobId', async (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || '');
+    const job = renderJobs.get(jobId);
+    if (!job || job.status !== 'done' || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: 'File hasil render tidak ditemukan.' });
+      return;
+    }
+
+    const stat = fs.statSync(job.outputPath);
+    res.setHeader('Content-Type', getFormatContentType(job.format));
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', `attachment; filename="${job.fileName}"`);
+
+    const readStream = fs.createReadStream(job.outputPath);
+    readStream.pipe(res);
+    readStream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+    });
+    res.on('finish', () => {
+      safeUnlink(job.outputPath);
+      renderJobs.delete(jobId);
+    });
+  });
+
+  app.post('/api/render-clip/cancel/:jobId', (req: Request, res: Response) => {
+    const job = renderJobs.get(String(req.params.jobId || ''));
+    if (job) {
+      job.status = 'cancelled';
+      if (job.proc && job.proc.exitCode === null) {
+        job.proc.kill('SIGTERM');
+      }
+      safeUnlink(job.outputPath);
+      if (job.assPath) safeUnlink(job.assPath);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/download-standalone', (_req: Request, res: Response) => {
+    try {
+      const zipBuf = buildStandaloneZipBuffer(__dirname, 'AutoClip-v1.0.0');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.setHeader('Content-Disposition', 'attachment; filename="AutoClip-v1.0.0-Standalone-PC.zip"');
+      res.send(zipBuf);
+    } catch (err) {
+      console.error('[download-standalone]', err);
+      res.status(500).json({ error: 'Gagal membuat paket ZIP standalone.' });
+    }
+  });
+
+  app.get('/api/export-capabilities', (req: Request, res: Response) => {
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const encoders = ffmpegAvailable ? detectHardwareEncoders(refresh).capabilities : [];
+    res.json({
+      ffmpeg: ffmpegAvailable,
+      formats: ffmpegAvailable ? ['mp4', 'mov', 'mkv', 'webm'] : ['webm'],
+      encoders,
+    });
+  });
+
+  app.post('/api/analyze-clips', async (req: Request, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY belum dikonfigurasi pada server. Silakan periksa Settings > Secrets.',
+        });
+        return;
+      }
+
+      const {
+        duration = 60,
+        fileName = 'video.mp4',
+        audioBase64,
+        audioMimeType = 'audio/wav',
+        keyframes = [],
+        transcript = '',
+        options = {},
+      } = req.body ?? {};
+
+      const durationSec = Number(duration);
+      if (!Number.isFinite(durationSec) || durationSec <= 0) {
+        res.status(400).json({ error: 'Durasi video tidak valid.' });
+        return;
+      }
+
+      const hasAudio = typeof audioBase64 === 'string' && audioBase64.length > 100;
+      const hasFrames = Array.isArray(keyframes) && keyframes.length > 0;
+      const hasTranscript = typeof transcript === 'string' && transcript.trim().length > 10;
+
+      if (!hasAudio && !hasFrames && !hasTranscript) {
+        res.status(400).json({
+          error: 'Tidak ada data audio, cuplikan gambar, maupun transkrip yang dapat dianalisis.',
+        });
+        return;
+      }
+
+      const maxClips = Math.max(1, Math.min(20, Number(options.maxClips) || 10));
+      const durationTarget = String(options.durationTarget || 'dynamic');
+      const language = String(options.language || 'id');
+      const focusPrompt = String(options.focusPrompt || '').trim();
+
+      const inputBlocks: any[] = [];
+
+      if (hasAudio) {
+        inputBlocks.push({
+          type: 'audio',
+          mime_type: audioMimeType,
+          data: audioBase64,
+        });
+      }
+
+      if (hasFrames) {
+        const limitedFrames = keyframes.slice(0, 24);
+        const frameLabels: string[] = [];
+        for (const frame of limitedFrames) {
+          if (frame?.data && frame?.mimeType) {
+            frameLabels.push(`${Number(frame.timestamp || 0).toFixed(1)}s`);
+            inputBlocks.push({
+              type: 'image',
+              mime_type: frame.mimeType,
+              data: frame.data,
+            });
+          }
+        }
+        if (frameLabels.length > 0) {
+          inputBlocks.push({
+            type: 'text',
+            text: `Urutan timestamp gambar cuplikan layar video di atas: ${frameLabels.join(', ')}. Amati dengan teliti tampilan game/HUD/aksi visual/reaksi webcam/teks layar pada setiap timestamp.`,
+          });
+        }
+      }
+
+      const promptParts = [
+        `Analisis konten video "${fileName}" dengan total durasi ${durationSec.toFixed(1)} detik (0 hingga ${durationSec.toFixed(1)} detik).`,
+        `Pilih ${maxClips} segmen terbaik yang BERBEDA, TIDAK MONOTON, dan tersebar merata dari awal, tengah, hingga akhir video (hindari memilih potongan yang bertumpuk atau berulang).`,
+        durationSec < 25
+          ? `Karena video berdurasi pendek (${durationSec.toFixed(1)} detik), sesuaikan durasi tiap klip secara proporsional tanpa melebihi total durasi video.`
+          : `Durasi tiap klip sebaiknya ${getDurationRangeText(durationTarget)} dan tidak melebihi batas total durasi ${durationSec.toFixed(1)} detik.`,
+        focusPrompt
+          ? `PRIORITAS UTAMA — ARAHAN MOMEN DARI PENGGUNA (WAJIB DIIKUTI KETAT): "${focusPrompt}". Setiap klip yang dipilih harus benar-benar relevan dengan arahan ini. Di kolom "reason", jelaskan secara spesifik mengapa momen tersebut sesuai dengan arahan dan apa yang terlihat di layar game/video.`
+          : `Jika video menampilkan gameplay/game, sesuaikan pemilihan klip dengan kejadian visual nyata di layar (HUD, kill feed, clutch, HP kritis, boss fight, combo/skill, fail/glitch lucu, skor, transisi ronde/map, serta reaksi suara/webcam).`,
+        `WAJIB VARIATIF & TIDAK MONOTON:`,
+        `- Variasikan kategori antar klip (misalnya: Clutch, Eliminasi, Mekanik, Reaksi, Fail/Lucu, Strategi, Momen Tegang, Komedi, Highlight, Comeback). Jangan semua klip berkategori sama.`,
+        `- Variasikan gaya judul dan gaya kalimat hook 3 detik pertama (jangan mengulang pola kalimat pembuka yang sama).`,
+        `- Setiap klip wajib dimulai sedikit sebelum aksi/klimaks dimulai (setup) dan berakhir setelah reaksi/hasil tuntas.`,
+        `Untuk setiap klip, sertakan potongan subtitle sinkron (start & end dalam detik absolut pada video asli) dengan teks pendek 4-8 kata per baris agar mudah dibaca di layar vertikal. Jika audio game minim dialog, buat callout/narasi subtitle singkat sesuai aksi layar yang nyata.`,
+        getLanguageInstruction(language),
+        hasTranscript ? `\nTranskrip / Naskah dari pengguna:\n${transcript.trim()}` : '',
+        !hasAudio && !hasTranscript
+          ? `Video ini tidak memiliki jalur suara yang jelas. Gunakan urutan gambar cuplikan layar game dan timestamp secara teliti untuk menentukan momen visual terbaik dan buat subtitle callout singkat yang relevan.`
+          : '',
+      ].filter(Boolean);
+
+      inputBlocks.push({
+        type: 'text',
+        text: promptParts.join('\n'),
+      });
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'Anda adalah editor highlight gaming dan konten pendek vertikal profesional. Anda selalu membaca tampilan layar game (HUD, kill feed, situasi clutch, darah/skor, boss fight, fail visual, ekspresi webcam) sekaligus audio/transkrip secara bersamaan. Aturan mutlak: (1) patuhi arahan momen pengguna sebagai prioritas #1, (2) hasil klip wajib variatif dan tidak monoton — tersebar di seluruh durasi video, tanpa tumpang tindih berlebihan, dengan kategori, panjang durasi, judul, dan hook yang beragam, (3) seluruh nilai startTime, endTime, subtitle.start, dan subtitle.end harus berada di rentang 0 sampai durasi total video.',
+        input: inputBlocks,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: clipResponseSchema,
+        },
+        generation_config: {
+          thinking_level: 'medium',
+        },
+        store: false,
+      });
+
+      const outputText = interaction.output_text?.trim();
+      if (!outputText) {
+        res.status(502).json({
+          error: 'Model tidak mengembalikan hasil analisis. Silakan coba kembali.',
+        });
+        return;
+      }
+
+      const parsed = JSON.parse(outputText);
+      const rawSanitized = sanitizeClips(Array.isArray(parsed?.clips) ? parsed.clips : [], durationSec);
+      const clips = deduplicateOverlappingClips(rawSanitized, maxClips);
+
+      if (clips.length === 0) {
+        res.status(502).json({
+          error: 'Tidak ada momen klip yang terdeteksi dari video tersebut.',
+        });
+        return;
+      }
+
+      res.json({
+        summary: String(parsed?.summary || '').trim(),
+        clips,
+      });
+    } catch (err) {
+      console.error('[analyze-clips]', err);
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/refine-clip', async (req: Request, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({ error: 'GEMINI_API_KEY belum dikonfigurasi pada server.' });
+        return;
+      }
+
+      const {
+        title = '',
+        hook = '',
+        subtitlesText = '',
+        tone = 'santai',
+        language = 'id',
+      } = req.body ?? {};
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'Anda adalah penulis naskah video pendek yang menulis judul padat, hook tajam tanpa clickbait palsu, caption siap unggah, dan tagar relevan.',
+        input: [
+          {
+            type: 'text',
+            text: `Tulis ulang metadata klip berikut dengan gaya bahasa "${tone}".
+${getLanguageInstruction(String(language))}
+Judul saat ini: ${title}
+Hook saat ini: ${hook}
+Isi subtitle / transkrip klip:
+${subtitlesText || '(tidak tersedia)'}`,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: refineResponseSchema,
+        },
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        store: false,
+      });
+
+      const outputText = interaction.output_text?.trim();
+      if (!outputText) {
+        res.status(502).json({ error: 'Gagal memperbarui teks klip.' });
+        return;
+      }
+
+      const parsed = JSON.parse(outputText);
+      const hashtags = Array.isArray(parsed.hashtags)
+        ? parsed.hashtags
+            .map((h: any) => String(h).trim())
+            .filter(Boolean)
+            .map((h: string) => (h.startsWith('#') ? h : `#${h.replace(/\s+/g, '')}`))
+            .slice(0, 6)
+        : [];
+
+      res.json({
+        title: String(parsed.title || title).trim(),
+        hook: String(parsed.hook || hook).trim(),
+        suggestedCaption: String(parsed.suggestedCaption || '').trim(),
+        hashtags,
+      });
+    } catch (err) {
+      console.error('[refine-clip]', err);
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  if (isProduction) {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`AutoClip v1.0.0 server listening on http://localhost:${PORT}`);
+    if (ffmpegAvailable) {
+      const caps = detectHardwareEncoders(false).capabilities;
+      const gpus = caps.filter((c) => c.id !== 'cpu' && c.available).map((c) => c.label);
+      console.log(
+        gpus.length > 0
+          ? `Hardware GPU aktif: ${gpus.join(', ')}`
+          : 'Hardware GPU tidak terdeteksi — render otomatis menggunakan CPU (libx264 / VP9).'
+      );
+    } else {
+      console.log('FFmpeg belum terpasang — render lokal akan dialihkan ke mode browser (WebM).');
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      console.log('Peringatan: GEMINI_API_KEY belum diisi di .env (analisis AI membutuhkan kunci Google AI Studio).');
+    }
+  });
+}
+
+// Keep reference so dist assets check stays quiet when inspecting
+export const _hasDist = fs.existsSync(path.resolve(__dirname, 'dist'));
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

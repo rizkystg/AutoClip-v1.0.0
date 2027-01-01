@@ -1,0 +1,69 @@
+{
+  "name": "autoclip-desktop",
+  "version": "1.0.0",
+  "description": "AutoClip v1.0.0 - Auto Clipper Video & Gameplay Desktop (Lokal GPU + AI)",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis portable -c.win.signAndEditExecutable=false",
+    "release:win": "electron-builder --win nsis portable --publish always -c.win.signAndEditExecutable=false",
+    "build:mac": "electron-builder --mac dmg",
+    "build:linux": "electron-builder --linux AppImage"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "dotenv": "^17.2.3",
+    "electron-updater": "^6.3.9",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "id.autoclip.desktop",
+    "productName": "AutoClip",
+    "asar": false,
+    "directories": {
+      "output": "dist-installer"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "package.json",
+      "app/**/*"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "rizkystg",
+        "repo": "AutoClip",
+        "releaseType": "release"
+      }
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "forceCodeSigning": false,
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "AutoClip-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "AutoClip-Portable-${version}.${ext}"
+    },
+    "mac": {
+      "category": "public.app-category.video",
+      "artifactName": "AutoClip-${version}.${ext}"
+    },
+    "linux": {
+      "category": "AudioVideo",
+      "artifactName": "AutoClip-${version}.${ext}"
+    }
+  }
+}
