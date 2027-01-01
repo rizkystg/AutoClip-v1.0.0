@@ -1132,6 +1132,60 @@ async function startServer() {
     }
   });
 
+  app.get('/api/download-setup-exe', async (_req: Request, res: Response) => {
+    let owner = 'rizkystg';
+    let repo = 'AutoClip';
+    try {
+      const candidates = [
+        path.join(__dirname, 'desktop', 'package.json'),
+        path.join(__dirname, '..', 'package.json'),
+      ];
+      for (const cfgPath of candidates) {
+        if (!fs.existsSync(cfgPath)) continue;
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        const pub = parsed?.build?.publish?.[0];
+        if (pub?.owner && pub?.repo && pub.owner !== 'GANTI_USERNAME_GITHUB') {
+          owner = String(pub.owner);
+          repo = String(pub.repo);
+          break;
+        }
+      }
+    } catch {
+      // use defaults
+    }
+
+    const fallbackUrl = `https://github.com/${owner}/${repo}/releases/latest`;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      const ghRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/latest`, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'AutoClip',
+        },
+        signal: ctrl.signal,
+      }).finally(() => clearTimeout(timer));
+
+      if (ghRes.ok) {
+        const release = (await ghRes.json()) as {
+          assets?: Array<{ name?: string; browser_download_url?: string }>;
+        };
+        const assets = Array.isArray(release.assets) ? release.assets : [];
+        const setupAsset =
+          assets.find((a) => typeof a.name === 'string' && /setup.*\.exe$/i.test(a.name)) ||
+          assets.find((a) => typeof a.name === 'string' && /\.exe$/i.test(a.name));
+        if (setupAsset?.browser_download_url) {
+          res.redirect(302, setupAsset.browser_download_url);
+          return;
+        }
+      }
+    } catch {
+      // fall through to releases page
+    }
+
+    res.redirect(302, fallbackUrl);
+  });
+
   app.get('/api/export-capabilities', (req: Request, res: Response) => {
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const encoders = ffmpegAvailable ? detectHardwareEncoders(refresh).capabilities : [];

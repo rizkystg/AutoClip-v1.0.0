@@ -142,10 +142,26 @@ export const GuideView: React.FC<{ onGoToStudio: () => void }> = ({ onGoToStudio
               terhubung ke server Gemini Google AI Studio.
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-1">
+              {!isDesktop && (
+                <a
+                  href="/api/download-setup-exe"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-orange-500/50 bg-orange-500/10 px-4 py-2 text-xs font-semibold text-orange-300 transition-colors hover:bg-orange-500/20"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Unduh Installer Windows (.exe)
+                </a>
+              )}
+
               <a
                 href="/api/download-standalone"
                 download="AutoClip-v1.0.0-Standalone-PC.zip"
-                className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-orange-500/50 bg-orange-500/10 px-4 py-2 text-xs font-semibold text-orange-300 transition-colors hover:bg-orange-500/20"
+                className={`inline-flex items-center gap-2 whitespace-nowrap rounded-lg border px-4 py-2 text-xs font-semibold transition-colors ${
+                  isDesktop
+                    ? 'border-orange-500/50 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20'
+                    : 'border-white/15 text-[#F1F3F6] hover:bg-white/[0.06]'
+                }`}
               >
                 <Download className="h-3.5 w-3.5" />
                 Unduh Paket Standalone PC (.zip)

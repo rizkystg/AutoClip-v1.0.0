@@ -12,8 +12,8 @@ Aplikasi ini berjalan **hybrid** untuk memotong hingga **20 klip** otomatis yang
    - **`AutoClip-Portable-1.0.0.exe`** (software portabel tanpa install)
 
 ## Auto-Update Otomatis Satu Pintu (GitHub Releases)
-1. Buat repositori publik baru di GitHub bernama `AutoClip` (misalnya `https://github.com/USERNAME/AutoClip`).
-2. Buka `desktop\package.json`, lalu ganti `"GANTI_USERNAME_GITHUB"` dengan username GitHub Anda (dan sesuaikan `"repo"` bila memakai nama repositori lain).
+1. Gunakan repositori publik di GitHub bernama `AutoClip` (`https://github.com/rizkystg/AutoClip`).
+2. Pastikan `owner` dan `repo` di `desktop\package.json` sesuai dengan repositori GitHub Anda.
 3. Buat GitHub Personal Access Token (scope `repo`) di `https://github.com/settings/tokens`.
 4. Setiap kali Anda ingin merilis versi baru (format SemVer `X.Y.Z`, contoh `1.0.1`), jalankan **`release-desktop-windows.bat`** di PC **atau** gunakan **GitHub Actions** (tab **Actions → Release AutoClip Windows → Run workflow**) untuk mem-build `.exe` dan menerbitkannya otomatis ke **GitHub Releases** lengkap dengan `latest.yml`.
 5. Saat pengguna mengklik **Cek Pembaruan** (atau saat membuka **`AutoClip-Setup.exe`**), aplikasi akan otomatis mengecek, mengunduh, lalu memasang pembaruan dan membuka ulang sendiri.

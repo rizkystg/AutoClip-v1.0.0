@@ -9,6 +9,7 @@ let mainWindow = null;
 let serverProc = null;
 let autoUpdater = null;
 let autoInstallWhenDownloaded = false;
+let manualCheckInProgress = false;
 
 function sendUpdateStatus(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -34,20 +35,24 @@ function setupAutoUpdater() {
 
   ipcMain.handle('desktop:check-update', async () => {
     autoInstallWhenDownloaded = true;
+    manualCheckInProgress = true;
     if (!app.isPackaged) {
       autoInstallWhenDownloaded = false;
+      manualCheckInProgress = false;
       const msg = 'Auto-update hanya aktif pada aplikasi .exe hasil build (Setup installer).';
       sendUpdateStatus({ status: 'unconfigured', message: msg });
       return { ok: false, error: msg };
     }
     if (!isUpdaterConfigured()) {
       autoInstallWhenDownloaded = false;
+      manualCheckInProgress = false;
       const msg = 'Isi username & repo GitHub di desktop/package.json sebelum merilis update.';
       sendUpdateStatus({ status: 'unconfigured', message: msg });
       return { ok: false, error: msg };
     }
     if (!autoUpdater) {
       autoInstallWhenDownloaded = false;
+      manualCheckInProgress = false;
       const msg = 'Modul electron-updater tidak tersedia.';
       sendUpdateStatus({ status: 'error', message: msg });
       return { ok: false, error: msg };
@@ -57,8 +62,21 @@ function setupAutoUpdater() {
       return { ok: true };
     } catch (err) {
       autoInstallWhenDownloaded = false;
+      const wasManual = manualCheckInProgress;
+      manualCheckInProgress = false;
       const msg = err instanceof Error ? err.message : 'Gagal memeriksa pembaruan.';
-      sendUpdateStatus({ status: 'error', message: msg });
+      if (/No published versions/i.test(msg)) {
+        if (wasManual) {
+          sendUpdateStatus({ status: 'not-available', version: app.getVersion() });
+        }
+        return { ok: true };
+      }
+      if (wasManual) {
+        const cleanMsg = /Cannot find latest\.yml/i.test(msg)
+          ? 'File latest.yml belum ada di GitHub Releases (harus diunggah bersama file .exe).'
+          : msg;
+        sendUpdateStatus({ status: 'error', message: cleanMsg });
+      }
       return { ok: false, error: msg };
     }
   });
@@ -94,6 +112,7 @@ function setupAutoUpdater() {
     });
 
     autoUpdater.on('update-available', (info) => {
+      manualCheckInProgress = false;
       sendUpdateStatus({
         status: 'available',
         version: info?.version || '',
@@ -102,6 +121,7 @@ function setupAutoUpdater() {
 
     autoUpdater.on('update-not-available', () => {
       autoInstallWhenDownloaded = false;
+      manualCheckInProgress = false;
       sendUpdateStatus({
         status: 'not-available',
         version: app.getVersion(),
@@ -118,6 +138,7 @@ function setupAutoUpdater() {
     autoUpdater.on('update-downloaded', (info) => {
       const willAutoInstall = autoInstallWhenDownloaded;
       autoInstallWhenDownloaded = false;
+      manualCheckInProgress = false;
       sendUpdateStatus({
         status: 'downloaded',
         version: info?.version || '',
@@ -133,10 +154,27 @@ function setupAutoUpdater() {
 
     autoUpdater.on('error', (err) => {
       autoInstallWhenDownloaded = false;
-      sendUpdateStatus({
-        status: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      });
+      const wasManual = manualCheckInProgress;
+      manualCheckInProgress = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/No published versions/i.test(msg)) {
+        if (wasManual) {
+          sendUpdateStatus({
+            status: 'not-available',
+            version: app.getVersion(),
+          });
+        }
+        return;
+      }
+      if (wasManual) {
+        const cleanMsg = /Cannot find latest\.yml/i.test(msg)
+          ? 'File latest.yml belum ada di GitHub Releases (harus diunggah bersama file .exe).'
+          : msg;
+        sendUpdateStatus({
+          status: 'error',
+          message: cleanMsg,
+        });
+      }
     });
   } catch {
     autoUpdater = null;
