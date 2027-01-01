@@ -1,0 +1,99 @@
+name: Release AutoClip Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versi rilis SemVer baru (contoh: 1.0.1 atau 1.0.2). Kosongkan untuk memakai versi di desktop/package.json.'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          $pkgPath = "desktop/package.json"
+          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_VER)) {
+            $ver = $env:INPUT_VER.Trim().TrimStart('v')
+          } elseif ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          }
+
+          if ($ver -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Format versi tidak valid: '$ver'. Gunakan format X.Y.Z, contoh 1.0.2."
+            exit 1
+          }
+
+          if ($pkg.version -ne $ver) {
+            node -e "const fs=require('fs');const p='desktop/package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');" "$ver"
+          }
+
+          $shouldRun = $true
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -notlike "refs/tags/*") {
+            gh release view "v$ver" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Rilis v$ver sudah ada di GitHub Releases. Lewati build otomatis."
+              $shouldRun = $false
+            }
+          }
+
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "should_run=$($shouldRun.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Install root dependencies
+        if: steps.meta.outputs.should_run == 'true'
+        shell: pwsh
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build frontend
+        if: steps.meta.outputs.should_run == 'true'
+        shell: pwsh
+        run: npm run build
+
+      - name: Prepare desktop server bundle
+        if: steps.meta.outputs.should_run == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path desktop/app | Out-Null
+          npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=desktop/app/server.mjs
+          if (Test-Path desktop/app/dist) { Remove-Item -Recurse -Force desktop/app/dist }
+          Copy-Item -Recurse -Force dist desktop/app/dist
+          Copy-Item -Force .env.example desktop/app/.env.example
+
+      - name: Install desktop dependencies & publish GitHub Release
+        if: steps.meta.outputs.should_run == 'true'
+        working-directory: desktop
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run release:win

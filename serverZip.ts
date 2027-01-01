@@ -20,7 +20,7 @@ const ALLOWED_ROOT_FILES = [
   'vite.config.ts',
 ];
 
-const ALLOWED_DIRS = ['src', 'scripts', 'dist', 'desktop'];
+const ALLOWED_DIRS = ['src', 'scripts', 'dist', 'desktop', '.github'];
 
 const BLOCKED_NAMES = new Set([
   '.env',
