@@ -54,7 +54,7 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "deleteAppDataOnUninstall": true,
-      "include": "build/installer.nsh",
+      "include": "nsis/custom.nsh",
       "artifactName": "AutoClip-Setup-${version}.${ext}"
     },
     "portable": {

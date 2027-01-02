@@ -12,16 +12,58 @@ const repoName = process.env.REPO_NAME || '';
 const ghToken = process.env.GH_TOKEN || '';
 const githubOutput = process.env.GITHUB_OUTPUT || '';
 
+const semverRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/;
+
+async function getNextPatchVersion(fallbackVer) {
+  if (!repoOwner || !repoName) return fallbackVer;
+  try {
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'AutoClip-CI',
+    };
+    if (ghToken) headers.Authorization = `Bearer ${ghToken}`;
+    const res = await fetch(
+      `https://api.github.com/repos/${repoOwner}/${repoName}/releases?per_page=20`,
+      { headers }
+    );
+    if (!res.ok) return fallbackVer;
+    const releases = await res.json();
+    if (!Array.isArray(releases)) return fallbackVer;
+
+    let maxTuple = null;
+    for (const rel of releases) {
+      const m = String(rel?.tag_name || '').match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+      if (!m) continue;
+      const tup = [Number(m[1]), Number(m[2]), Number(m[3])];
+      if (
+        !maxTuple ||
+        tup[0] > maxTuple[0] ||
+        (tup[0] === maxTuple[0] && tup[1] > maxTuple[1]) ||
+        (tup[0] === maxTuple[0] && tup[1] === maxTuple[1] && tup[2] > maxTuple[2])
+      ) {
+        maxTuple = tup;
+      }
+    }
+    if (!maxTuple) return fallbackVer;
+    return `${maxTuple[0]}.${maxTuple[1]}.${maxTuple[2] + 1}`;
+  } catch {
+    return fallbackVer;
+  }
+}
+
 let ver = String(pkg.version || '').trim();
-if (eventName === 'workflow_dispatch' && inputVer) {
-  ver = inputVer;
+if (eventName === 'workflow_dispatch') {
+  if (inputVer) {
+    ver = inputVer;
+  } else {
+    ver = await getNextPatchVersion(ver);
+  }
 } else if (ref.startsWith('refs/tags/v') || ref.startsWith('refs/tags/V')) {
   ver = refName.replace(/^v/i, '');
 }
 
-const semverRe = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/;
 if (!semverRe.test(ver)) {
-  console.error(`Format versi tidak valid: "${ver}". Gunakan format X.Y.Z, contoh 1.0.2.`);
+  console.error(`Format versi tidak valid: "${ver}". Gunakan format X.Y.Z, contoh 1.0.4.`);
   process.exit(1);
 }
 
@@ -51,7 +93,7 @@ if (eventName === 'push' && !ref.startsWith('refs/tags/') && repoOwner && repoNa
       shouldRun = false;
     }
   } catch {
-    // Proceed with release build if tag lookup fails transiently
+    // Proceed if tag lookup fails transiently
   }
 }
 
