@@ -142,14 +142,32 @@ export function drawFramedVideoFrame(
   framingMode: FramingMode,
   cropXPercent: number,
   subtitleText?: string,
-  subtitleStyle: SubtitleStylePreset = 'amber'
+  subtitleStyle: SubtitleStylePreset = 'amber',
+  colorPreset: string = 'none'
 ) {
+  ctx.save();
+  // Apply real-time canvas CSS filter preview for color grading
+  if (colorPreset === 'vibrant') {
+    ctx.filter = 'saturate(132%) contrast(112%) brightness(103%)';
+  } else if (colorPreset === 'cinematic') {
+    ctx.filter = 'saturate(115%) contrast(122%) brightness(96%)';
+  } else if (colorPreset === 'punchy') {
+    ctx.filter = 'saturate(125%) contrast(128%) brightness(102%)';
+  } else if (colorPreset === 'noir') {
+    ctx.filter = 'grayscale(100%) contrast(135%) brightness(95%)';
+  } else {
+    ctx.filter = 'none';
+  }
+
   ctx.fillStyle = '#090A0D';
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  if (!vw || !vh) return;
+  if (!vw || !vh) {
+    ctx.restore();
+    return;
+  }
 
   const videoAspect = vw / vh;
   const targetAspect = canvasWidth / canvasHeight;
@@ -170,7 +188,20 @@ export function drawFramedVideoFrame(
     const bgY = (canvasHeight - bgH) / 2;
     ctx.filter = 'blur(22px) brightness(0.55)';
     ctx.drawImage(video, bgX - 20, bgY - 20, bgW + 40, bgH + 40);
-    ctx.restore();
+    ctx.restore(); // restore to color grade filter
+
+    // Re-apply color filter context for foreground
+    if (colorPreset === 'vibrant') {
+      ctx.filter = 'saturate(132%) contrast(112%) brightness(103%)';
+    } else if (colorPreset === 'cinematic') {
+      ctx.filter = 'saturate(115%) contrast(122%) brightness(96%)';
+    } else if (colorPreset === 'punchy') {
+      ctx.filter = 'saturate(125%) contrast(128%) brightness(102%)';
+    } else if (colorPreset === 'noir') {
+      ctx.filter = 'grayscale(100%) contrast(135%) brightness(95%)';
+    } else {
+      ctx.filter = 'none';
+    }
 
     // Draw crisp centered foreground fitted inside canvas
     let fgW = canvasWidth;
@@ -203,6 +234,8 @@ export function drawFramedVideoFrame(
 
     ctx.drawImage(video, sx, sy, sWidth, sHeight, 0, 0, canvasWidth, canvasHeight);
   }
+
+  ctx.restore(); // restore context state before drawing subtitles without grading filter
 
   // Subtle bottom contrast gradient if subtitle is active
   if (subtitleText && subtitleText.trim()) {

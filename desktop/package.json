@@ -1,7 +1,7 @@
 {
   "name": "autoclip-desktop",
-  "version": "1.0.5",
-  "description": "AutoClip v1.0.5 - Auto Clipper Video & Gameplay Desktop (Lokal GPU + AI + Color Grading)",
+  "version": "1.0.7",
+  "description": "AutoClip v1.0.7 - Auto Clipper Video & Gameplay Desktop (Lokal GPU + AI + Color Grading)",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
