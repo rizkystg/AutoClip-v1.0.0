@@ -1,7 +1,8 @@
-import type { KeyframeInput } from '../types';
+import type { AudioSpike, KeyframeInput } from '../types';
 
 export interface ProcessedAudioResult {
   peaks: number[];
+  audioSpikes: AudioSpike[];
   audioBase64: string | null;
   audioMimeType: string;
   hasAudio: boolean;
@@ -105,11 +106,83 @@ export function computeWaveformPeaks(audioBuffer: AudioBuffer, barCount = 220): 
   return peaks.map((p) => Number(Math.max(0.06, p / maxPeak).toFixed(3)));
 }
 
+export function detectAudioSpikesFromBuffer(
+  audioBuffer: AudioBuffer,
+  desiredCount = 24,
+  minGapSec = 10
+): AudioSpike[] {
+  const channel = audioBuffer.getChannelData(0);
+  const sr = audioBuffer.sampleRate || 44100;
+  const totalSec = Math.floor(audioBuffer.duration);
+  if (totalSec < 4) return [];
+
+  const secRms: number[] = [];
+  const stride = Math.max(1, Math.floor(sr / 400));
+  for (let s = 0; s < totalSec; s++) {
+    const start = s * sr;
+    const end = Math.min(channel.length, (s + 1) * sr);
+    let sumSq = 0;
+    let cnt = 0;
+    for (let j = start; j < end; j += stride) {
+      const v = channel[j] || 0;
+      sumSq += v * v;
+      cnt++;
+    }
+    secRms.push(cnt > 0 ? Math.sqrt(sumSq / cnt) : 0);
+  }
+
+  let globalMax = 0;
+  let globalSum = 0;
+  for (const v of secRms) {
+    if (v > globalMax) globalMax = v;
+    globalSum += v;
+  }
+  if (globalMax <= 0.0001) return [];
+  const globalMean = globalSum / secRms.length;
+
+  const scored: { time: number; score: number }[] = [];
+  for (let t = 1; t < secRms.length - 1; t++) {
+    const burst = Math.max(secRms[t], (secRms[t - 1] + secRms[t] + secRms[t + 1]) / 3);
+    if (burst < globalMean * 0.95) continue;
+
+    const winStart = Math.max(0, t - 16);
+    const winEnd = Math.min(secRms.length, t + 17);
+    let localSum = 0;
+    for (let k = winStart; k < winEnd; k++) localSum += secRms[k];
+    const localAvg = localSum / Math.max(1, winEnd - winStart);
+
+    const contrast = localAvg > 0.0001 ? Math.min(3.5, burst / localAvg) : 1;
+    if (burst < globalMean * 1.15 && contrast < 1.22) continue;
+
+    const normalizedGlobal = burst / globalMax;
+    const score = normalizedGlobal * 0.62 + (contrast / 3.5) * 0.38;
+    scored.push({ time: t, score });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const selected: { time: number; score: number }[] = [];
+  for (const cand of scored) {
+    if (!selected.some((s) => Math.abs(s.time - cand.time) < minGapSec)) {
+      selected.push(cand);
+      if (selected.length >= desiredCount) break;
+    }
+  }
+
+  const topScore = selected[0]?.score || 1;
+  return selected
+    .map((s) => ({
+      time: Number(s.time.toFixed(1)),
+      intensity: Math.max(35, Math.min(100, Math.round((s.score / topScore) * 100))),
+    }))
+    .sort((a, b) => a.time - b.time);
+}
+
 export async function extractWaveformAndAudio(file: File): Promise<ProcessedAudioResult> {
-  // For very large files (> 180MB), skip full decode in browser to prevent memory spikes
-  if (file.size > 180 * 1024 * 1024) {
+  // For very large files (> 220MB), avoid browser OOM (desktop/FFmpeg scanner handles full audio!)
+  if (file.size > 220 * 1024 * 1024) {
     return {
       peaks: [],
+      audioSpikes: [],
       audioBase64: null,
       audioMimeType: 'audio/wav',
       hasAudio: false,
@@ -121,6 +194,7 @@ export async function extractWaveformAndAudio(file: File): Promise<ProcessedAudi
   if (!AudioCtx) {
     return {
       peaks: [],
+      audioSpikes: [],
       audioBase64: null,
       audioMimeType: 'audio/wav',
       hasAudio: false,
@@ -133,6 +207,8 @@ export async function extractWaveformAndAudio(file: File): Promise<ProcessedAudi
     const rawBuffer = await file.arrayBuffer();
     const audioBuffer = await ctx.decodeAudioData(rawBuffer.slice(0));
     const peaks = computeWaveformPeaks(audioBuffer, 220);
+    const spikeTarget = Math.min(30, Math.max(10, Math.round(audioBuffer.duration / 45)));
+    const audioSpikes = detectAudioSpikesFromBuffer(audioBuffer, spikeTarget, 10);
 
     // Choose sample rate so payload stays compact (< ~20MB raw WAV)
     const duration = audioBuffer.duration;
@@ -140,14 +216,15 @@ export async function extractWaveformAndAudio(file: File): Promise<ProcessedAudi
     if (duration > 480) targetSampleRate = 8000;
     else if (duration > 240) targetSampleRate = 10000;
 
-    // Limit audio analysis window to first 16 minutes if extremely long
-    const maxSeconds = 16 * 60;
+    // Limit browser WAV capture to 18 minutes if extremely long
+    const maxSeconds = 18 * 60;
     const monoSamples = mixAndResample(audioBuffer, targetSampleRate, maxSeconds);
     const wavBuffer = encodeMonoWav(monoSamples, targetSampleRate);
     const audioBase64 = arrayBufferToBase64(wavBuffer);
 
     return {
       peaks,
+      audioSpikes,
       audioBase64,
       audioMimeType: 'audio/wav',
       hasAudio: true,
@@ -156,6 +233,7 @@ export async function extractWaveformAndAudio(file: File): Promise<ProcessedAudi
   } catch {
     return {
       peaks: [],
+      audioSpikes: [],
       audioBase64: null,
       audioMimeType: 'audio/wav',
       hasAudio: false,
@@ -169,7 +247,8 @@ export async function extractWaveformAndAudio(file: File): Promise<ProcessedAudi
 export async function extractKeyframes(
   videoUrl: string,
   duration: number,
-  count = 8
+  count = 16,
+  audioSpikes: AudioSpike[] = []
 ): Promise<KeyframeInput[]> {
   if (!Number.isFinite(duration) || duration <= 0) return [];
 
@@ -180,7 +259,7 @@ export async function extractKeyframes(
   video.preload = 'auto';
 
   await new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error('Timeout loading video metadata')), 10000);
+    const timer = window.setTimeout(() => reject(new Error('Timeout loading video metadata')), 12000);
     video.onloadeddata = () => {
       window.clearTimeout(timer);
       resolve();
@@ -202,29 +281,54 @@ export async function extractKeyframes(
   const ctx = canvas.getContext('2d');
   if (!ctx) return [];
 
-  const frames: KeyframeInput[] = [];
-  const safeCount = Math.max(4, Math.min(24, count));
-  const step = duration / (safeCount + 1);
+  const safeCount = Math.max(8, Math.min(32, count));
+  const targets: { ts: number; isPeak: boolean }[] = [];
 
-  for (let i = 1; i <= safeCount; i++) {
-    const ts = Math.min(Math.max(0.1, i * step), Math.max(0.1, duration - 0.1));
+  // Prioritize loudest audio spike timestamps first so AI visually sees the climax
+  const topSpikes = [...audioSpikes]
+    .sort((a, b) => b.intensity - a.intensity)
+    .slice(0, Math.floor(safeCount * 0.55));
+
+  for (const sp of topSpikes) {
+    const ts = Math.min(Math.max(0.2, sp.time), Math.max(0.2, duration - 0.2));
+    if (!targets.some((t) => Math.abs(t.ts - ts) < 3.5)) {
+      targets.push({ ts: Number(ts.toFixed(1)), isPeak: true });
+    }
+  }
+
+  // Fill remaining slots evenly across the whole timeline
+  const anchorCount = Math.max(8, safeCount - targets.length);
+  const step = duration / (anchorCount + 1);
+  for (let i = 1; i <= anchorCount; i++) {
+    const ts = Number(Math.min(Math.max(0.2, i * step), Math.max(0.2, duration - 0.2)).toFixed(1));
+    if (!targets.some((t) => Math.abs(t.ts - ts) < 2.5)) {
+      targets.push({ ts, isPeak: false });
+    }
+  }
+
+  targets.sort((a, b) => a.ts - b.ts);
+  const finalTargets = targets.slice(0, safeCount);
+
+  const frames: KeyframeInput[] = [];
+  for (const target of finalTargets) {
     await new Promise<void>((resolve) => {
       const timeout = window.setTimeout(resolve, 2500);
       video.onseeked = () => {
         window.clearTimeout(timeout);
         resolve();
       };
-      video.currentTime = ts;
+      video.currentTime = target.ts;
     });
 
     ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.68);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
     const base64 = dataUrl.split(',')[1];
     if (base64) {
       frames.push({
-        timestamp: Number(ts.toFixed(1)),
+        timestamp: target.ts,
         mimeType: 'image/jpeg',
         data: base64,
+        isPeak: target.isPeak,
       });
     }
   }

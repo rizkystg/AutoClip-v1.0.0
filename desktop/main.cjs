@@ -223,7 +223,7 @@ function waitForHealth(port, timeoutMs = 15000) {
 
     const retry = () => {
       if (Date.now() - started >= timeoutMs) {
-        reject(new Error('Server lokal AutoClip v1.0.0 gagal merespons tepat waktu.'));
+        reject(new Error(`Server lokal AutoClip v${app.getVersion()} gagal merespons tepat waktu.`));
         return;
       }
       setTimeout(tick, 250);
@@ -284,6 +284,7 @@ function startBackendServer(port, envDir, apiKey = '') {
     ELECTRON_RUN_AS_NODE: '1',
     NODE_ENV: 'production',
     PORT: String(port),
+    AUTOCLIP_VERSION: app.getVersion(),
   };
   if (apiKey) {
     childEnv.GEMINI_API_KEY = apiKey;
@@ -386,7 +387,7 @@ async function createDesktopWindow() {
     height: 860,
     minWidth: 1024,
     minHeight: 680,
-    title: 'AutoClip v1.0.0',
+    title: `AutoClip v${app.getVersion()}`,
     backgroundColor: '#0E1014',
     autoHideMenuBar: true,
     webPreferences: {
@@ -420,7 +421,7 @@ app.whenReady().then(() => {
   setupAutoUpdater();
   createDesktopWindow().catch((err) => {
     dialog.showErrorBox(
-      'Gagal Membuka AutoClip v1.0.0',
+      `Gagal Membuka AutoClip v${app.getVersion()}`,
       err instanceof Error ? err.message : String(err)
     );
     app.quit();

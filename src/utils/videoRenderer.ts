@@ -718,6 +718,35 @@ export async function uploadSourceVideoChunks(
   }
 }
 
+export interface ServerSourceInspection {
+  peaks: number[];
+  audioSpikes: { time: number; intensity: number }[];
+  keyframes: { timestamp: number; mimeType: string; data: string; isPeak?: boolean }[];
+  audioBase64: string | null;
+  audioMimeType: string;
+}
+
+export async function inspectSourceOnServer(
+  sourceId: string,
+  duration: number,
+  targetFrames = 30,
+  signal?: AbortSignal
+): Promise<ServerSourceInspection> {
+  const res = await fetch('/api/inspect-source', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceId, duration, targetFrames }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const msg = await readErrorResponse(res, 'Gagal memindai audio dan frame video di server');
+    throw new Error(msg);
+  }
+
+  return res.json();
+}
+
 export interface DirectServerRenderParams {
   sourceId: string;
   clip: ClipItem;

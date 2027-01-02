@@ -9,7 +9,16 @@ export const GuideView: React.FC<{ onGoToStudio: () => void }> = ({ onGoToStudio
 
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.klipDesktop : undefined;
-    if (!bridge?.isDesktop) return;
+    if (!bridge?.isDesktop) {
+      fetch('/api/latest-release-info')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          const ver = data?.latestVersion || data?.currentVersion;
+          if (ver) setDesktopVersion(String(ver));
+        })
+        .catch(() => {});
+      return;
+    }
     let currentVer = '';
     bridge
       .getVersion()
@@ -61,7 +70,7 @@ export const GuideView: React.FC<{ onGoToStudio: () => void }> = ({ onGoToStudio
     <main className="mx-auto w-full max-w-[920px] px-6 py-12">
       <div className="space-y-3 border-b border-white/[0.08] pb-8">
         <h1 className="text-3xl font-semibold tracking-tight text-[#F1F3F6]">
-          Cara kerja AutoClip v1.0.0
+          Cara kerja AutoClip{desktopVersion ? ` v${desktopVersion}` : ''}
         </h1>
         <p className="max-w-2xl text-[15px] leading-relaxed text-[#9AA2B0]">
           Pratinjau dan pemotongan linimasa berjalan instan di browser, sedangkan proses ekspor
@@ -156,7 +165,7 @@ export const GuideView: React.FC<{ onGoToStudio: () => void }> = ({ onGoToStudio
 
               <a
                 href="/api/download-standalone"
-                download="AutoClip-v1.0.0-Standalone-PC.zip"
+                download={desktopVersion ? `AutoClip-v${desktopVersion}-Standalone-PC.zip` : 'AutoClip-Standalone-PC.zip'}
                 className={`inline-flex items-center gap-2 whitespace-nowrap rounded-lg border px-4 py-2 text-xs font-semibold transition-colors ${
                   isDesktop
                     ? 'border-orange-500/50 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20'

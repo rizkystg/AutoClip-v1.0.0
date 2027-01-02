@@ -12,6 +12,7 @@ const ALLOWED_ROOT_FILES = [
   'metadata.json',
   'package.json',
   'server.ts',
+  'serverAudioScanner.ts',
   'serverVideoEngine.ts',
   'serverZip.ts',
   'start-mac-linux.sh',

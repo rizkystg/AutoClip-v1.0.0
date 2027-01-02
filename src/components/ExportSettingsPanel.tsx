@@ -245,7 +245,7 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                 {' · '}
                 <a
                   href="/api/download-standalone"
-                  download="AutoClip-v1.0.0-Standalone-PC.zip"
+                  download="AutoClip-Standalone-PC.zip"
                   className="font-medium text-[#B8C0CC] underline underline-offset-2 hover:text-white"
                 >
                   Paket PC (.zip)
@@ -417,7 +417,7 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
                 {' · '}
                 <a
                   href="/api/download-standalone"
-                  download="AutoClip-v1.0.0-Standalone-PC.zip"
+                  download="AutoClip-Standalone-PC.zip"
                   className="font-medium text-[#B8C0CC] underline underline-offset-2 hover:text-white"
                 >
                   Paket PC (.zip)

@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Upload, Film, FileText, Trash2 } from 'lucide-react';
 import type {
   AnalysisOptions,
+  ContentPreset,
   DurationTarget,
   OutputLanguage,
   SavedProjectMeta,
@@ -60,7 +61,13 @@ export const UploadStage: React.FC<UploadStageProps> = ({
     onStartVideo(selectedFile, transcript);
   };
 
+  const presetChoices: { value: ContentPreset; label: string }[] = [
+    { value: 'gaming', label: 'Streaming Game' },
+    { value: 'general', label: 'Umum / Podcast' },
+  ];
+
   const durationChoices: { value: DurationTarget; label: string }[] = [
+    { value: 'fast', label: 'Cepat' },
     { value: 'dynamic', label: 'Variasi' },
     { value: '15-30', label: '15–30d' },
     { value: '30-60', label: '30–60d' },
@@ -83,9 +90,9 @@ export const UploadStage: React.FC<UploadStageProps> = ({
               Ubah video panjang menjadi klip pendek siap tayang
             </h1>
             <p className="max-w-xl text-[15px] leading-relaxed text-[#9AA2B0]">
-              Unggah rekaman gameplay, livestream, podcast, atau wawancara. AutoClip v1.0.0
-              membaca tampilan layar dan audio untuk memilih hingga 20 momen variatif sesuai
-              arahan Anda, lengkap dengan subtitle sinkron dan render GPU lokal.
+              Unggah rekaman gameplay, livestream, podcast, atau wawancara. AutoClip memindai
+              lonjakan audio dan layar game untuk memotong hingga 30 klip variatif sesuai arahan
+              Anda, lengkap dengan subtitle sinkron dan render GPU lokal.
             </p>
           </div>
 
@@ -149,8 +156,32 @@ export const UploadStage: React.FC<UploadStageProps> = ({
 
           {/* Analysis configuration */}
           <div className="space-y-5 border-t border-white/[0.08] pt-6">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+              <div className="space-y-2 sm:col-span-5">
+                <label className="block text-xs font-medium text-[#9AA2B0]">
+                  Mode deteksi cut
+                </label>
+                <div className="flex rounded-lg bg-[#15181F] p-1">
+                  {presetChoices.map((choice) => (
+                    <button
+                      key={choice.value}
+                      type="button"
+                      onClick={() =>
+                        onChangeOptions({ ...options, contentPreset: choice.value })
+                      }
+                      className={`flex-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
+                        options.contentPreset === choice.value
+                          ? 'bg-[#262B37] text-[#F1F3F6]'
+                          : 'text-[#8E96A4] hover:text-[#F1F3F6]'
+                      }`}
+                    >
+                      {choice.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2 sm:col-span-7">
                 <label className="block text-xs font-medium text-[#9AA2B0]">
                   Target durasi klip
                 </label>
@@ -162,7 +193,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                       onClick={() =>
                         onChangeOptions({ ...options, durationTarget: choice.value })
                       }
-                      className={`flex-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
+                      className={`flex-1 whitespace-nowrap rounded-md px-1.5 py-1.5 text-[11px] font-medium transition-colors sm:text-xs ${
                         options.durationTarget === choice.value
                           ? 'bg-[#262B37] text-[#F1F3F6]'
                           : 'text-[#8E96A4] hover:text-[#F1F3F6]'
@@ -173,13 +204,15 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                   ))}
                 </div>
               </div>
+            </div>
 
-              <div className="space-y-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
+              <div className="space-y-2 sm:col-span-6">
                 <label className="block text-xs font-medium text-[#9AA2B0]">
-                  Jumlah klip (maks 20)
+                  Jumlah klip (maks 30)
                 </label>
                 <div className="flex rounded-lg bg-[#15181F] p-1">
-                  {[5, 10, 15, 20].map((count) => (
+                  {[10, 15, 20, 30].map((count) => (
                     <button
                       key={count}
                       type="button"
@@ -195,10 +228,8 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                   ))}
                 </div>
               </div>
-            </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-12">
-              <div className="space-y-2 sm:col-span-5">
+              <div className="space-y-2 sm:col-span-6">
                 <label className="block text-xs font-medium text-[#9AA2B0]">
                   Bahasa subtitle
                 </label>
@@ -219,30 +250,30 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                   ))}
                 </div>
               </div>
+            </div>
 
-              <div className="space-y-2 sm:col-span-7">
-                <div className="flex items-center justify-between gap-4">
-                  <label htmlFor="focus-prompt" className="text-xs font-medium text-[#9AA2B0]">
-                    Arahan momen (diikuti ketat AI)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowTranscript((v) => !v)}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[#9AA2B0] transition-colors hover:text-[#F1F3F6]"
-                  >
-                    <FileText className="h-3.5 w-3.5" />
-                    {showTranscript ? 'Sembunyikan transkrip' : 'Transkrip manual'}
-                  </button>
-                </div>
-                <input
-                  id="focus-prompt"
-                  type="text"
-                  value={options.focusPrompt}
-                  onChange={(e) => onChangeOptions({ ...options, focusPrompt: e.target.value })}
-                  placeholder="Contoh: Clutch 1v3, kill beruntun, fail lucu, boss fight, reaksi kaget"
-                  className="w-full rounded-lg border border-white/10 bg-[#15181F] px-3.5 py-2 text-sm text-[#F1F3F6] placeholder-[#6B7382] outline-none transition-colors focus:border-orange-500/70"
-                />
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-4">
+                <label htmlFor="focus-prompt" className="text-xs font-medium text-[#9AA2B0]">
+                  Arahan momen (diikuti ketat AI)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowTranscript((v) => !v)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[#9AA2B0] transition-colors hover:text-[#F1F3F6]"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  {showTranscript ? 'Sembunyikan transkrip' : 'Transkrip manual'}
+                </button>
               </div>
+              <input
+                id="focus-prompt"
+                type="text"
+                value={options.focusPrompt}
+                onChange={(e) => onChangeOptions({ ...options, focusPrompt: e.target.value })}
+                placeholder="Contoh: Clutch 1v3, kill beruntun, fail lucu, boss fight, reaksi kaget"
+                className="w-full rounded-lg border border-white/10 bg-[#15181F] px-3.5 py-2 text-sm text-[#F1F3F6] placeholder-[#6B7382] outline-none transition-colors focus:border-orange-500/70"
+              />
             </div>
 
             {showTranscript && (
@@ -298,7 +329,7 @@ export const UploadStage: React.FC<UploadStageProps> = ({
             ) : (
               <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-[#1C2029] to-[#0E1014] p-8 text-center">
                 <Film className="mb-3 h-10 w-10 text-orange-400" strokeWidth={1.5} />
-                <p className="text-sm font-medium text-[#F1F3F6]">AutoClip v1.0.0 Studio</p>
+                <p className="text-sm font-medium text-[#F1F3F6]">AutoClip Studio</p>
               </div>
             )}
             <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent p-6">
@@ -306,8 +337,8 @@ export const UploadStage: React.FC<UploadStageProps> = ({
                 Cocok untuk gameplay, livestream, podcast, dan siaran ulang
               </p>
               <p className="mt-1 text-xs text-white/75">
-                Hingga 20 klip variatif <span aria-hidden="true">·</span> Analisis layar &amp;
-                audio <span aria-hidden="true">·</span> Ekspor MP4, MOV, MKV, WebM &amp; SRT
+                Hingga 30 klip variatif <span aria-hidden="true">·</span> Pindai lonjakan audio &amp;
+                layar <span aria-hidden="true">·</span> Ekspor MP4, MOV, MKV, WebM &amp; SRT
               </p>
             </div>
           </div>

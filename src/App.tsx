@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { Plus, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import type {
   AnalysisOptions,
   AspectRatioPreset,
+  AudioSpike,
   ClipItem,
   ClipTone,
   EncoderCapability,
@@ -11,6 +12,7 @@ import type {
   ExportJobState,
   ExportSettings,
   FramingMode,
+  KeyframeInput,
   SavedProjectMeta,
   SubtitleStylePreset,
 } from './types';
@@ -21,6 +23,7 @@ import {
 } from './utils/mediaProcessor';
 import {
   exportClipToWebm,
+  inspectSourceOnServer,
   renderClipDirectOnServer,
   uploadSourceVideoChunks,
 } from './utils/videoRenderer';
@@ -98,8 +101,9 @@ export default function App() {
   const [clipFilter, setClipFilter] = useState<ClipFilter>('all');
 
   const [options, setOptions] = useState<AnalysisOptions>({
+    contentPreset: 'gaming',
     durationTarget: 'dynamic',
-    maxClips: 10,
+    maxClips: 15,
     language: 'id',
     focusPrompt: '',
   });
@@ -113,6 +117,7 @@ export default function App() {
   const [processingStage, setProcessingStage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isRefining, setIsRefining] = useState<boolean>(false);
+  const [isFindingMore, setIsFindingMore] = useState<boolean>(false);
 
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -136,28 +141,62 @@ export default function App() {
   const [savedProjects, setSavedProjects] = useState<SavedProjectMeta[]>(() =>
     loadSavedProjects()
   );
-  const [desktopVersion, setDesktopVersion] = useState<string>('1.0.0');
+  const [desktopVersion, setDesktopVersion] = useState<string>('');
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [browserUpdateNotice, setBrowserUpdateNotice] = useState<BrowserUpdateNotice | null>(null);
 
   useEffect(() => {
+    if (!desktopVersion) return;
+    document.title = `AutoClip v${desktopVersion} — Studio Auto Clipper Video & Gameplay`;
+  }, [desktopVersion]);
+
+  useEffect(() => {
     const bridge = window.klipDesktop;
-    if (!bridge?.isDesktop) return;
-    bridge
-      .getVersion()
-      .then((ver) => {
-        if (ver) setDesktopVersion(ver);
+    if (bridge?.isDesktop) {
+      bridge
+        .getVersion()
+        .then((ver) => {
+          if (ver) setDesktopVersion(ver);
+        })
+        .catch(() => {});
+
+      fetch('/api/health')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.version) {
+            setDesktopVersion((prev) => prev || String(data.version));
+          }
+        })
+        .catch(() => {});
+
+      return bridge.onUpdateStatus((payload) => {
+        if (payload.status === 'checking' || payload.status === 'available' || payload.status === 'downloading') {
+          if (payload.manual || payload.status !== 'checking') {
+            setCheckingUpdate(true);
+          }
+        } else {
+          setCheckingUpdate(false);
+        }
+      });
+    }
+
+    // In browser / local server mode, read server version & latest GitHub release
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.version) {
+          setDesktopVersion((prev) => prev || String(data.version));
+        }
       })
       .catch(() => {});
-    return bridge.onUpdateStatus((payload) => {
-      if (payload.status === 'checking' || payload.status === 'available' || payload.status === 'downloading') {
-        if (payload.manual || payload.status !== 'checking') {
-          setCheckingUpdate(true);
-        }
-      } else {
-        setCheckingUpdate(false);
-      }
-    });
+
+    fetch('/api/latest-release-info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        const ver = data?.latestVersion || data?.currentVersion;
+        if (ver) setDesktopVersion(String(ver));
+      })
+      .catch(() => {});
   }, []);
 
   const handleHeaderCheckUpdate = useCallback(async () => {
@@ -211,6 +250,13 @@ export default function App() {
   const exportAbortRef = useRef<AbortController | null>(null);
   const sourceFileRef = useRef<File | null>(null);
   const serverSourceIdRef = useRef<string | null>(null);
+  const analysisCacheRef = useRef<{
+    audioBase64: string | null;
+    audioMimeType: string;
+    keyframes: KeyframeInput[];
+    audioSpikes: AudioSpike[];
+    transcript: string;
+  } | null>(null);
 
   const activeClip = useMemo(
     () => clips.find((c) => c.id === activeClipId) ?? null,
@@ -358,14 +404,56 @@ export default function App() {
         throw new Error('Durasi video terlalu pendek atau tidak terbaca.');
       }
 
-      setProcessingStage('Mengekstrak gelombang audio...');
-      const audioResult = await extractWaveformAndAudio(file);
+      let peaks: number[] = [];
+      let audioBase64: string | null = null;
+      let audioMimeType = 'audio/wav';
+      let audioSpikes: AudioSpike[] = [];
+      let keyframes: KeyframeInput[] = [];
+      let preUploadedSourceId: string | null = null;
+      let probedFps: number | null = null;
+      let probedDims: { width: number; height: number } | null = null;
 
-      setProcessingStage('Mengambil cuplikan layar game...');
-      const frameCount = audioResult.hasAudio
-        ? Math.min(24, Math.max(14, options.maxClips >= 12 ? 20 : 14))
-        : 24;
-      const keyframes = await extractKeyframes(nextUrl, meta.duration, frameCount).catch(() => []);
+      const targetFrames = Math.min(32, Math.max(18, options.maxClips + 10));
+      const useServerInspection = ffmpegReady && (file.size > 110 * 1024 * 1024 || meta.duration > 600);
+
+      if (useServerInspection) {
+        try {
+          setProcessingStage('Menyiapkan file stream (1% · sekali saja)...');
+          const uploaded = await uploadSourceVideoChunks(file, (pct) => {
+            setProcessingStage(`Menyiapkan file stream (${pct}% · sekali saja)...`);
+          });
+          preUploadedSourceId = uploaded.sourceId;
+          if (uploaded.probe?.fps) probedFps = uploaded.probe.fps;
+          if (uploaded.probe?.width && uploaded.probe?.height) {
+            probedDims = { width: uploaded.probe.width, height: uploaded.probe.height };
+          }
+
+          setProcessingStage('Memindai lonjakan audio & momen game...');
+          const inspected = await inspectSourceOnServer(uploaded.sourceId, meta.duration, targetFrames);
+          peaks = inspected.peaks;
+          audioSpikes = inspected.audioSpikes;
+          audioBase64 = inspected.audioBase64;
+          audioMimeType = inspected.audioMimeType || 'audio/mp3';
+          keyframes = inspected.keyframes;
+        } catch {
+          // Gracefully fall back to browser analysis if server upload/scan fails
+        }
+      }
+
+      if (keyframes.length === 0) {
+        setProcessingStage('Mengekstrak gelombang & lonjakan audio...');
+        const audioResult = await extractWaveformAndAudio(file);
+        peaks = audioResult.peaks;
+        audioSpikes = audioResult.audioSpikes;
+        audioBase64 = audioResult.audioBase64;
+        audioMimeType = audioResult.audioMimeType;
+
+        setProcessingStage('Mengambil cuplikan layar game...');
+        const frameCount = audioResult.hasAudio
+          ? Math.min(30, Math.max(16, options.maxClips + 8))
+          : 30;
+        keyframes = await extractKeyframes(nextUrl, meta.duration, frameCount, audioSpikes).catch(() => []);
+      }
 
       setProcessingStage('Mendeteksi momen terbaik...');
       const response = await fetch('/api/analyze-clips', {
@@ -374,9 +462,10 @@ export default function App() {
         body: JSON.stringify({
           fileName: file.name,
           duration: meta.duration,
-          audioBase64: audioResult.audioBase64,
-          audioMimeType: audioResult.audioMimeType,
+          audioBase64,
+          audioMimeType,
           keyframes,
+          audioSpikes,
           transcript: manualTranscript,
           options,
         }),
@@ -395,14 +484,21 @@ export default function App() {
       // Apply loaded state cleanly
       revokePreviousUrl(videoUrl);
       sourceFileRef.current = file;
-      serverSourceIdRef.current = null;
-      setSourceFps(null);
+      serverSourceIdRef.current = preUploadedSourceId;
+      analysisCacheRef.current = {
+        audioBase64,
+        audioMimeType,
+        keyframes,
+        audioSpikes,
+        transcript: manualTranscript,
+      };
+      setSourceFps(probedFps);
       setProjectId(`proj-${Date.now()}`);
       setFileName(file.name);
       setVideoUrl(nextUrl);
       setDuration(meta.duration);
-      setVideoDims({ width: meta.width, height: meta.height });
-      setWaveformPeaks(audioResult.peaks);
+      setVideoDims(probedDims ?? { width: meta.width, height: meta.height });
+      setWaveformPeaks(peaks);
       setVideoSummary(payload.summary || '');
       setClips(detectedClips);
       setActiveClipId(detectedClips[0].id);
@@ -410,7 +506,9 @@ export default function App() {
       setCurrentTime(detectedClips[0].startTime);
       setIsPlaying(false);
       // Automatically pick Blur Fit for horizontal videos cropped to vertical
-      if (meta.width > meta.height) {
+      const finalWidth = probedDims?.width ?? meta.width;
+      const finalHeight = probedDims?.height ?? meta.height;
+      if (finalWidth > finalHeight) {
         setFramingMode('blur-fit');
       } else {
         setFramingMode('cover');
@@ -459,6 +557,7 @@ export default function App() {
     revokePreviousUrl(videoUrl);
     sourceFileRef.current = null;
     serverSourceIdRef.current = null;
+    analysisCacheRef.current = null;
     setSourceFps(null);
     setVideoUrl(null);
     setProjectId(null);
@@ -543,6 +642,82 @@ export default function App() {
     setClips((prev) => [...prev, newClip]);
     setActiveClipId(newClip.id);
     handleSeek(newClip.startTime);
+  };
+
+  const handleFindMoreClips = async () => {
+    if (isFindingMore || !videoUrl || duration <= 0) return;
+    setErrorMessage(null);
+    setIsFindingMore(true);
+    try {
+      let cache = analysisCacheRef.current;
+      if (!cache) {
+        if (ffmpegReady && serverSourceIdRef.current) {
+          const inspected = await inspectSourceOnServer(serverSourceIdRef.current, duration, 30);
+          cache = {
+            audioBase64: inspected.audioBase64,
+            audioMimeType: inspected.audioMimeType || 'audio/mp3',
+            keyframes: inspected.keyframes,
+            audioSpikes: inspected.audioSpikes,
+            transcript: '',
+          };
+          analysisCacheRef.current = cache;
+        } else {
+          const keyframes = await extractKeyframes(videoUrl, duration, 28).catch(() => []);
+          cache = {
+            audioBase64: null,
+            audioMimeType: 'audio/wav',
+            keyframes,
+            audioSpikes: [],
+            transcript: '',
+          };
+          analysisCacheRef.current = cache;
+        }
+      }
+
+      const response = await fetch('/api/analyze-clips', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: fileName || 'video.mp4',
+          duration,
+          audioBase64: cache.audioBase64,
+          audioMimeType: cache.audioMimeType,
+          keyframes: cache.keyframes,
+          audioSpikes: cache.audioSpikes,
+          excludeRanges: clips.map((c) => ({ startTime: c.startTime, endTime: c.endTime })),
+          transcript: cache.transcript,
+          options: {
+            ...options,
+            maxClips: 10,
+          },
+        }),
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload?.error || 'Gagal mencari klip tambahan.');
+      }
+
+      const extraRaw: ClipItem[] = Array.isArray(payload.clips) ? payload.clips : [];
+      if (extraRaw.length === 0) {
+        throw new Error('Tidak ditemukan momen baru yang belum terpotong.');
+      }
+
+      const stamp = Date.now();
+      const extraClips = extraRaw.map((c, idx) => ({
+        ...c,
+        id: `clip-more-${stamp}-${idx}`,
+        selected: true,
+      }));
+
+      setClips((prev) => [...prev, ...extraClips]);
+      setActiveClipId(extraClips[0].id);
+      handleSeek(extraClips[0].startTime);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal mencari klip tambahan.');
+    } finally {
+      setIsFindingMore(false);
+    }
   };
 
   const handleDeleteClip = (clipId: string) => {
@@ -873,9 +1048,11 @@ export default function App() {
           className="inline-flex shrink-0 items-baseline gap-2 whitespace-nowrap text-lg font-semibold tracking-tight text-[#F1F3F6]"
         >
           <span>AutoClip</span>
-          <span className="font-mono text-[11px] font-normal text-[#8E96A4]">
-            v{desktopVersion}
-          </span>
+          {desktopVersion && (
+            <span className="font-mono text-[11px] font-normal text-[#8E96A4]">
+              v{desktopVersion}
+            </span>
+          )}
         </button>
 
         <nav className="flex items-center gap-6 text-sm font-medium">
@@ -1033,15 +1210,29 @@ export default function App() {
                       {clips.length} klip <span aria-hidden="true">·</span> {formatTime(duration)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleAddManualClip}
-                    title="Tambah potongan manual dari posisi playhead"
-                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/10 px-2.5 py-1.5 text-xs font-medium text-[#C4CBD6] transition-colors hover:bg-white/[0.06] hover:text-[#F1F3F6]"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Manual
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {videoUrl && (
+                      <button
+                        type="button"
+                        disabled={isFindingMore}
+                        onClick={handleFindMoreClips}
+                        title="Cari potongan momen tambahan dengan AI di luar klip yang sudah ada"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-orange-500/40 bg-orange-500/10 px-2.5 py-1.5 text-xs font-medium text-orange-300 transition-colors hover:bg-orange-500/20 disabled:opacity-50"
+                      >
+                        <Sparkles className={`h-3.5 w-3.5 ${isFindingMore ? 'animate-pulse' : ''}`} />
+                        {isFindingMore ? 'Mencari...' : 'AI Lagi'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleAddManualClip}
+                      title="Tambah potongan manual dari posisi playhead"
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/10 px-2.5 py-1.5 text-xs font-medium text-[#C4CBD6] transition-colors hover:bg-white/[0.06] hover:text-[#F1F3F6]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Manual
+                    </button>
+                  </div>
                 </div>
 
                 {videoSummary && (

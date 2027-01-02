@@ -16,12 +16,35 @@ import {
   type VideoProbeInfo,
 } from './serverVideoEngine.ts';
 import { buildStandaloneZipBuffer } from './serverZip.ts';
+import { inspectVideoAudioAndFrames } from './serverAudioScanner.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
+
+function getCurrentAppVersion(): string {
+  const fromEnv = (process.env.AUTOCLIP_VERSION || '').trim().replace(/^v/i, '');
+  if (fromEnv) return fromEnv;
+  try {
+    const candidates = [
+      path.join(__dirname, 'desktop', 'package.json'),
+      path.join(__dirname, '..', 'package.json'),
+      path.join(__dirname, 'package.json'),
+    ];
+    for (const cfgPath of candidates) {
+      if (!fs.existsSync(cfgPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim().replace(/^v/i, '');
+      }
+    }
+  } catch {
+    // use default
+  }
+  return '1.0.0';
+}
 
 // Shared server-side Gemini client
 const ai = new GoogleGenAI({
@@ -149,7 +172,12 @@ function formatApiError(err: unknown): { status: number; message: string } {
 }
 
 function getDurationRangeText(target: string): string {
-  if (target === 'dynamic') return 'bervariasi secara dinamis (12–20 detik untuk aksi cepat/kill/reaksi, 25–45 detik untuk clutch/cerita utuh, sesekali 45–60 detik untuk alur penting)';
+  if (target === 'fast') {
+    return 'padat dan cepat (8 hingga 20 detik per klip: langsung masuk 2-3 detik sebelum aksi puncak/kill/fail dan potong segera setelah reaksi selesai, hindari jeda jalan/lobby)';
+  }
+  if (target === 'dynamic') {
+    return 'bervariasi secara dinamis mengikuti ritme momen (8–20 detik untuk kill cepat/reaksi/fail, 22–40 detik untuk clutch/teamfight/alur utuh, sesekali 42–58 detik jika ketegangan terus berlanjut)';
+  }
   if (target === '15-30') return '15 hingga 30 detik';
   if (target === '60-90') return '60 hingga 90 detik';
   return '30 hingga 60 detik';
@@ -226,23 +254,45 @@ function sanitizeClips(rawClips: unknown[], duration: number) {
 
 function deduplicateOverlappingClips<T extends { startTime: number; endTime: number }>(
   clips: T[],
-  maxCount: number
+  maxCount: number,
+  excludeRanges: Array<{ startTime: number; endTime: number }> = []
 ): T[] {
-  const kept: T[] = [];
-  for (const cand of clips) {
+  const overlapsExisting = (cand: { startTime: number; endTime: number }, list: Array<{ startTime: number; endTime: number }>, threshold: number) => {
     const candLen = Math.max(0.5, cand.endTime - cand.startTime);
-    const heavilyOverlaps = kept.some((k) => {
+    return list.some((k) => {
       const kLen = Math.max(0.5, k.endTime - k.startTime);
       const overlap = Math.max(0, Math.min(cand.endTime, k.endTime) - Math.max(cand.startTime, k.startTime));
       const minLen = Math.min(candLen, kLen);
-      return overlap / minLen > 0.55;
+      return overlap / minLen > threshold;
     });
-    if (!heavilyOverlaps) {
-      kept.push(cand);
-    }
+  };
+
+  const validCandidates = clips.filter((c) => !overlapsExisting(c, excludeRanges, 0.35));
+
+  const kept: T[] = [];
+  const deferred: T[] = [];
+  for (const cand of validCandidates) {
     if (kept.length >= maxCount) break;
+    const tooClose = kept.some((k) => Math.abs(k.startTime - cand.startTime) < 3 && Math.abs(k.endTime - cand.endTime) < 3);
+    if (!tooClose && !overlapsExisting(cand, kept, 0.42)) {
+      kept.push(cand);
+    } else {
+      deferred.push(cand);
+    }
   }
-  return kept.map((c, idx) => ({ ...c, selected: idx < 5 }));
+
+  // Second pass: if strict non-overlap fell short of maxCount, allow slightly closer adjacent cuts
+  if (kept.length < maxCount) {
+    for (const cand of deferred) {
+      if (kept.length >= maxCount) break;
+      const identical = kept.some((k) => Math.abs(k.startTime - cand.startTime) < 4);
+      if (!identical && !overlapsExisting(cand, kept, 0.68)) {
+        kept.push(cand);
+      }
+    }
+  }
+
+  return kept.map((c, idx) => ({ ...c, selected: idx < Math.min(8, maxCount) }));
 }
 
 const FORMAT_ALLOWLIST = new Set(['mp4', 'mov', 'mkv', 'webm']);
@@ -1117,15 +1167,16 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, version: getCurrentAppVersion() });
   });
 
   app.get('/api/download-standalone', (_req: Request, res: Response) => {
     try {
-      const zipBuf = buildStandaloneZipBuffer(__dirname, 'AutoClip-v1.0.0');
+      const ver = getCurrentAppVersion();
+      const zipBuf = buildStandaloneZipBuffer(__dirname, `AutoClip-v${ver}`);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Length', String(zipBuf.length));
-      res.setHeader('Content-Disposition', 'attachment; filename="AutoClip-v1.0.0-Standalone-PC.zip"');
+      res.setHeader('Content-Disposition', `attachment; filename="AutoClip-v${ver}-Standalone-PC.zip"`);
       res.send(zipBuf);
     } catch (err) {
       console.error('[download-standalone]', err);
@@ -1190,7 +1241,7 @@ async function startServer() {
   app.get('/api/latest-release-info', async (_req: Request, res: Response) => {
     let owner = 'rizkystg';
     let repo = 'AutoClip';
-    let currentVersion = '1.0.0';
+    const currentVersion = getCurrentAppVersion();
     try {
       const candidates = [
         path.join(__dirname, 'desktop', 'package.json'),
@@ -1199,9 +1250,6 @@ async function startServer() {
       for (const cfgPath of candidates) {
         if (!fs.existsSync(cfgPath)) continue;
         const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        if (typeof parsed?.version === 'string' && parsed.version.trim()) {
-          currentVersion = parsed.version.trim();
-        }
         const pub = parsed?.build?.publish?.[0];
         if (pub?.owner && pub?.repo && pub.owner !== 'GANTI_USERNAME_GITHUB') {
           owner = String(pub.owner);
@@ -1302,6 +1350,39 @@ async function startServer() {
     });
   });
 
+  app.post('/api/inspect-source', async (req: Request, res: Response) => {
+    if (!ffmpegAvailable) {
+      res.status(501).json({ error: 'FFmpeg tidak tersedia di server.' });
+      return;
+    }
+
+    const sourceId = sanitizeUploadId(req.body?.sourceId);
+    if (!sourceId) {
+      res.status(400).json({ error: 'sourceId tidak valid.' });
+      return;
+    }
+
+    const src = storedSources.get(sourceId);
+    if (!src || !fs.existsSync(src.path)) {
+      res.status(404).json({ error: 'File video sumber tidak ditemukan di server.' });
+      return;
+    }
+
+    src.createdAt = Date.now();
+    const probedDur = src.probe?.duration && src.probe.duration > 0 ? src.probe.duration : Number(req.body?.duration) || 60;
+    const targetFrames = Math.max(12, Math.min(34, Number(req.body?.targetFrames) || 30));
+
+    try {
+      const inspected = await inspectVideoAudioAndFrames(src.path, probedDur, targetFrames);
+      res.json(inspected);
+    } catch (err) {
+      console.error('[inspect-source]', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memindai audio dan cuplikan video.',
+      });
+    }
+  });
+
   app.post('/api/analyze-clips', async (req: Request, res: Response) => {
     try {
       const activeKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -1319,6 +1400,8 @@ async function startServer() {
         audioBase64,
         audioMimeType = 'audio/wav',
         keyframes = [],
+        audioSpikes = [],
+        excludeRanges = [],
         transcript = '',
         options = {},
       } = req.body ?? {};
@@ -1340,10 +1423,31 @@ async function startServer() {
         return;
       }
 
-      const maxClips = Math.max(1, Math.min(20, Number(options.maxClips) || 10));
+      const maxClips = Math.max(1, Math.min(35, Number(options.maxClips) || 15));
+      const candidateGoal = Math.min(42, maxClips + Math.max(4, Math.ceil(maxClips * 0.35)));
+      const contentPreset = String(options.contentPreset || 'gaming');
       const durationTarget = String(options.durationTarget || 'dynamic');
       const language = String(options.language || 'id');
       const focusPrompt = String(options.focusPrompt || '').trim();
+
+      const sanitizedSpikes = Array.isArray(audioSpikes)
+        ? audioSpikes
+            .map((s: any) => ({
+              time: Number(s?.time),
+              intensity: Number(s?.intensity) || 70,
+            }))
+            .filter((s) => Number.isFinite(s.time) && s.time >= 0 && s.time <= durationSec)
+            .slice(0, 35)
+        : [];
+
+      const sanitizedExcludes = Array.isArray(excludeRanges)
+        ? excludeRanges
+            .map((r: any) => ({
+              startTime: Number(r?.startTime),
+              endTime: Number(r?.endTime),
+            }))
+            .filter((r) => Number.isFinite(r.startTime) && Number.isFinite(r.endTime) && r.endTime > r.startTime)
+        : [];
 
       const inputBlocks: any[] = [];
 
@@ -1356,11 +1460,12 @@ async function startServer() {
       }
 
       if (hasFrames) {
-        const limitedFrames = keyframes.slice(0, 24);
+        const limitedFrames = keyframes.slice(0, 34);
         const frameLabels: string[] = [];
         for (const frame of limitedFrames) {
           if (frame?.data && frame?.mimeType) {
-            frameLabels.push(`${Number(frame.timestamp || 0).toFixed(1)}s`);
+            const tsLabel = `${Number(frame.timestamp || 0).toFixed(1)}s${frame.isPeak ? ' [LONJAKAN AUDIO]' : ''}`;
+            frameLabels.push(tsLabel);
             inputBlocks.push({
               type: 'image',
               mime_type: frame.mimeType,
@@ -1371,29 +1476,55 @@ async function startServer() {
         if (frameLabels.length > 0) {
           inputBlocks.push({
             type: 'text',
-            text: `Urutan timestamp gambar cuplikan layar video di atas: ${frameLabels.join(', ')}. Amati dengan teliti tampilan game/HUD/aksi visual/reaksi webcam/teks layar pada setiap timestamp.`,
+            text: `Urutan timestamp gambar cuplikan layar video di atas: ${frameLabels.join(', ')}. Amati dengan teliti tampilan game/HUD/kill feed/aksi visual/reaksi webcam/teks layar pada setiap timestamp.`,
           });
         }
       }
 
+      const spikeSummaryText =
+        sanitizedSpikes.length > 0
+          ? `PETA LONJAKAN AUDIO TERDETEKSI (titik keramaian suara / teriakan / tembakan / tawa di video): ${sanitizedSpikes
+              .map((s) => `${s.time.toFixed(1)}s (intensitas ${s.intensity}%)`)
+              .join(', ')}. Gunakan titik-titik lonjakan audio ini sebagai acuan utama untuk menemukan aksi klimaks dan memotong tepat 2-4 detik sebelumnya hingga reaksi selesai!`
+          : '';
+
+      const excludeText =
+        sanitizedExcludes.length > 0
+          ? `HINDARI RENTANG WAKTU YANG SUDAH DIPOTONG SEBELUMNYA: ${sanitizedExcludes
+              .map((r) => `${r.startTime.toFixed(1)}s-${r.endTime.toFixed(1)}s`)
+              .join(', ')}. WAJIB cari momen BARU di luar rentang waktu tersebut.`
+          : '';
+
+      const gamingInstruction =
+        contentPreset === 'gaming'
+          ? [
+              `MODE STREAMING GAME AKTIF — ATURAN CUT KETAT:`,
+              `- Potong AGRESIF dan PADAT: jangan mulai terlalu awal saat masih jalan kaki, looting sepi, atau diam di lobby. Mulai klip 2-4 detik tepat sebelum aksi/ketegangan terjadi, dan tutup klip 2-4 detik setelah hasil/reaksi streamer tuntas.`,
+              `- Jika ada momen panjang dengan jeda bosan di tengah, pecah menjadi potongan-potongan pendek yang padat aksi (misalnya 10-25 detik per cut) daripada satu klip panjang yang hambar.`,
+              `- Prioritaskan: kill beruntun / multi-kill / ace / wipe, clutch 1vX / HP kritis, fail / blunder lucu, jumpscare / panik / rage, boss fight, comeback skor, serta reaksi webcam/suara pecah.`,
+            ].join('\n')
+          : `Sesuaikan potongan klip dengan kejadian visual nyata, puncak argumen/cerita, atau reaksi penting dari video.`;
+
       const promptParts = [
         `Analisis konten video "${fileName}" dengan total durasi ${durationSec.toFixed(1)} detik (0 hingga ${durationSec.toFixed(1)} detik).`,
-        `Pilih ${maxClips} segmen terbaik yang BERBEDA, TIDAK MONOTON, dan tersebar merata dari awal, tengah, hingga akhir video (hindari memilih potongan yang bertumpuk atau berulang).`,
+        `Kembalikan ${candidateGoal} kandidat klip terbaik agar setelah penyaringan tetap tersedia minimal ${maxClips} klip yang BERBEDA, PADAT, TIDAK MONOTON, dan tersebar merata dari awal, tengah, hingga akhir video (hindari potongan yang bertumpuk atau berulang).`,
         durationSec < 25
           ? `Karena video berdurasi pendek (${durationSec.toFixed(1)} detik), sesuaikan durasi tiap klip secara proporsional tanpa melebihi total durasi video.`
           : `Durasi tiap klip sebaiknya ${getDurationRangeText(durationTarget)} dan tidak melebihi batas total durasi ${durationSec.toFixed(1)} detik.`,
         focusPrompt
           ? `PRIORITAS UTAMA — ARAHAN MOMEN DARI PENGGUNA (WAJIB DIIKUTI KETAT): "${focusPrompt}". Setiap klip yang dipilih harus benar-benar relevan dengan arahan ini. Di kolom "reason", jelaskan secara spesifik mengapa momen tersebut sesuai dengan arahan dan apa yang terlihat di layar game/video.`
-          : `Jika video menampilkan gameplay/game, sesuaikan pemilihan klip dengan kejadian visual nyata di layar (HUD, kill feed, clutch, HP kritis, boss fight, combo/skill, fail/glitch lucu, skor, transisi ronde/map, serta reaksi suara/webcam).`,
+          : '',
+        gamingInstruction,
+        spikeSummaryText,
+        excludeText,
         `WAJIB VARIATIF & TIDAK MONOTON:`,
         `- Variasikan kategori antar klip (misalnya: Clutch, Eliminasi, Mekanik, Reaksi, Fail/Lucu, Strategi, Momen Tegang, Komedi, Highlight, Comeback). Jangan semua klip berkategori sama.`,
         `- Variasikan gaya judul dan gaya kalimat hook 3 detik pertama (jangan mengulang pola kalimat pembuka yang sama).`,
-        `- Setiap klip wajib dimulai sedikit sebelum aksi/klimaks dimulai (setup) dan berakhir setelah reaksi/hasil tuntas.`,
         `Untuk setiap klip, sertakan potongan subtitle sinkron (start & end dalam detik absolut pada video asli) dengan teks pendek 4-8 kata per baris agar mudah dibaca di layar vertikal. Jika audio game minim dialog, buat callout/narasi subtitle singkat sesuai aksi layar yang nyata.`,
         getLanguageInstruction(language),
         hasTranscript ? `\nTranskrip / Naskah dari pengguna:\n${transcript.trim()}` : '',
         !hasAudio && !hasTranscript
-          ? `Video ini tidak memiliki jalur suara yang jelas. Gunakan urutan gambar cuplikan layar game dan timestamp secara teliti untuk menentukan momen visual terbaik dan buat subtitle callout singkat yang relevan.`
+          ? `Gunakan urutan gambar cuplikan layar game, titik lonjakan audio, dan timestamp secara teliti untuk menentukan potongan momen terbaik dan buat subtitle callout singkat yang relevan.`
           : '',
       ].filter(Boolean);
 
@@ -1405,7 +1536,7 @@ async function startServer() {
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         system_instruction:
-          'Anda adalah editor highlight gaming dan konten pendek vertikal profesional. Anda selalu membaca tampilan layar game (HUD, kill feed, situasi clutch, darah/skor, boss fight, fail visual, ekspresi webcam) sekaligus audio/transkrip secara bersamaan. Aturan mutlak: (1) patuhi arahan momen pengguna sebagai prioritas #1, (2) hasil klip wajib variatif dan tidak monoton — tersebar di seluruh durasi video, tanpa tumpang tindih berlebihan, dengan kategori, panjang durasi, judul, dan hook yang beragam, (3) seluruh nilai startTime, endTime, subtitle.start, dan subtitle.end harus berada di rentang 0 sampai durasi total video.',
+          'Anda adalah editor highlight livestream gaming dan konten pendek vertikal profesional. Anda selalu membaca peta lonjakan audio, tampilan layar game (HUD, kill feed, clutch, HP kritis, boss fight, fail visual, ekspresi webcam), dan audio secara bersamaan. Aturan mutlak: (1) patuhi arahan momen pengguna sebagai prioritas #1, (2) untuk streaming game, potong ketat tepat sebelum aksi pecah tanpa membuang durasi pada jalan/looting sepi, (3) hasil klip harus penuh jumlahnya, tersebar di seluruh durasi video, tanpa tumpang tindih berlebihan, dengan kategori, panjang durasi, judul, dan hook yang beragam, (4) seluruh nilai startTime, endTime, subtitle.start, dan subtitle.end harus berada di rentang 0 sampai durasi total video.',
         input: inputBlocks,
         response_format: {
           type: 'text',
@@ -1428,11 +1559,11 @@ async function startServer() {
 
       const parsed = JSON.parse(outputText);
       const rawSanitized = sanitizeClips(Array.isArray(parsed?.clips) ? parsed.clips : [], durationSec);
-      const clips = deduplicateOverlappingClips(rawSanitized, maxClips);
+      const clips = deduplicateOverlappingClips(rawSanitized, maxClips, sanitizedExcludes);
 
       if (clips.length === 0) {
         res.status(502).json({
-          error: 'Tidak ada momen klip yang terdeteksi dari video tersebut.',
+          error: 'Tidak ada momen klip baru yang terdeteksi dari video tersebut.',
         });
         return;
       }
@@ -1537,7 +1668,7 @@ ${subtitlesText || '(tidak tersedia)'}`,
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AutoClip v1.0.0 server listening on http://localhost:${PORT}`);
+    console.log(`AutoClip v${getCurrentAppVersion()} server listening on http://localhost:${PORT}`);
     if (ffmpegAvailable) {
       const caps = detectHardwareEncoders(false).capabilities;
       const gpus = caps.filter((c) => c.id !== 'cpu' && c.available).map((c) => c.label);

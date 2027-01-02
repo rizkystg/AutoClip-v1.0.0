@@ -27,23 +27,32 @@ export type FramingMode = 'cover' | 'blur-fit';
 
 export type SubtitleStylePreset = 'classic' | 'amber' | 'card' | 'minimal';
 
-export type DurationTarget = 'dynamic' | '15-30' | '30-60' | '60-90';
+export type DurationTarget = 'fast' | 'dynamic' | '15-30' | '30-60' | '60-90';
+
+export type ContentPreset = 'gaming' | 'general';
 
 export type OutputLanguage = 'id' | 'source' | 'en';
 
 export type ClipTone = 'edukatif' | 'provokatif' | 'santai' | 'profesional';
 
 export interface AnalysisOptions {
+  contentPreset: ContentPreset;
   durationTarget: DurationTarget;
   maxClips: number;
   language: OutputLanguage;
   focusPrompt: string;
 }
 
+export interface AudioSpike {
+  time: number;
+  intensity: number;
+}
+
 export interface KeyframeInput {
   timestamp: number;
   mimeType: string;
   data: string; // base64 without data URL prefix
+  isPeak?: boolean;
 }
 
 export type ExportFormat = 'mp4' | 'mov' | 'mkv' | 'webm';
