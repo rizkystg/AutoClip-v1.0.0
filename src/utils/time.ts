@@ -87,3 +87,23 @@ export function downloadTextFile(content: string, fileName: string, mimeType = '
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export function sanitizeSafeFileName(name: string, fallback = 'file'): string {
+  const cleaned = (name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, 100);
+}
+
+export function buildExportFolderName(sourceFileName: string, date = new Date()): string {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const baseName = (sourceFileName || 'video').replace(/\.[^/.]+$/, '');
+  const safeBase = sanitizeSafeFileName(baseName.replace(/\s+/g, '-'), 'video').slice(0, 60);
+  return `${yyyy}-${mm}-${dd}_${safeBase}`;
+}
+

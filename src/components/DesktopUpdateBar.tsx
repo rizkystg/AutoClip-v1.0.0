@@ -30,6 +30,14 @@ export interface KlipDesktopBridge {
   downloadUpdate: () => Promise<{ ok: boolean; error?: string }>;
   installUpdate: () => void;
   onUpdateStatus: (cb: (payload: DesktopUpdatePayload) => void) => () => void;
+  saveBatchStart?: (folderName: string) => Promise<{ ok: boolean; batchId?: string; folderPath?: string; error?: string }>;
+  saveBatchFile?: (
+    batchId: string,
+    fileName: string,
+    data: ArrayBuffer | Uint8Array
+  ) => Promise<{ ok: boolean; error?: string }>;
+  saveBatchFinish?: (batchId: string, openFolder?: boolean) => Promise<{ ok: boolean; folderPath?: string; error?: string }>;
+  openExportFolder?: (folderPath: string) => Promise<{ ok: boolean }>;
 }
 
 declare global {

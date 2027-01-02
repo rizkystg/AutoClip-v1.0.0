@@ -774,6 +774,10 @@ export default function App() {
     handleUpdateClip(clipId, (prev) => ({ ...prev, selected: !prev.selected }));
   };
 
+  const handleToggleSelectAll = (selectAll: boolean) => {
+    setClips((prev) => prev.map((c) => ({ ...c, selected: selectAll })));
+  };
+
   const handleAddManualClip = () => {
     const start = Math.max(0, Math.min(currentTime, Math.max(0, duration - 5)));
     const end = Math.min(duration || 30, start + 20);
@@ -1278,6 +1282,7 @@ export default function App() {
       ) : view === 'export' ? (
         <ExportQueueView
           clips={clips}
+          sourceFileName={fileName || 'video'}
           videoUrl={videoUrl}
           sourceWidth={videoDims.width}
           sourceHeight={videoDims.height}
@@ -1293,6 +1298,7 @@ export default function App() {
           isBatchExporting={isBatchExporting}
           onChangeExportSettings={setExportSettings}
           onToggleSelect={handleToggleSelectClip}
+          onToggleSelectAll={handleToggleSelectAll}
           onStartBatchExport={handleStartBatchExport}
           onCancelExport={handleCancelExport}
           onExportSingle={handleExportSingle}

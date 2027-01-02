@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -28,6 +29,102 @@ function isUpdaterConfigured() {
   } catch {
     return false;
   }
+}
+
+const activeBatchFolders = new Map();
+const allowedExportFolders = new Set();
+
+function sanitizeExportSegment(raw, fallback) {
+  const cleaned = path
+    .basename(String(raw || ''))
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, 100);
+}
+
+function setupBatchExportIpc() {
+  ipcMain.handle('desktop:save-batch-start', async (_event, payload) => {
+    try {
+      const baseDir = path.resolve(app.getPath('downloads'), 'AutoClip');
+      fs.mkdirSync(baseDir, { recursive: true });
+      const safeFolder = sanitizeExportSegment(payload?.folderName, 'AutoClip-Export');
+      const targetDir = path.resolve(baseDir, safeFolder);
+      if (!targetDir.startsWith(baseDir + path.sep)) {
+        return { ok: false, error: 'Nama folder ekspor tidak valid.' };
+      }
+      fs.mkdirSync(targetDir, { recursive: true });
+      const batchId = crypto.randomBytes(12).toString('hex');
+      activeBatchFolders.set(batchId, targetDir);
+      allowedExportFolders.add(targetDir);
+      return { ok: true, batchId, folderPath: targetDir };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membuat folder ekspor.',
+      };
+    }
+  });
+
+  ipcMain.handle('desktop:save-batch-file', async (_event, payload) => {
+    try {
+      const batchId = typeof payload?.batchId === 'string' ? payload.batchId : '';
+      const targetDir = activeBatchFolders.get(batchId);
+      if (!targetDir) {
+        return { ok: false, error: 'Sesi penyimpanan folder tidak ditemukan.' };
+      }
+      const safeFile = sanitizeExportSegment(payload?.fileName, '');
+      if (!safeFile) {
+        return { ok: false, error: 'Nama file tidak valid.' };
+      }
+      const targetFile = path.resolve(targetDir, safeFile);
+      if (!targetFile.startsWith(targetDir + path.sep)) {
+        return { ok: false, error: 'Lokasi file di luar folder tujuan.' };
+      }
+      const rawData = payload?.data;
+      let buf;
+      if (Buffer.isBuffer(rawData)) {
+        buf = rawData;
+      } else if (rawData instanceof Uint8Array) {
+        buf = Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+      } else if (rawData instanceof ArrayBuffer) {
+        buf = Buffer.from(rawData);
+      } else {
+        return { ok: false, error: 'Data file tidak valid.' };
+      }
+      fs.writeFileSync(targetFile, buf);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan file ke folder.',
+      };
+    }
+  });
+
+  ipcMain.handle('desktop:save-batch-finish', async (_event, payload) => {
+    const batchId = typeof payload?.batchId === 'string' ? payload.batchId : '';
+    const targetDir = activeBatchFolders.get(batchId);
+    if (!targetDir) {
+      return { ok: false, error: 'Sesi penyimpanan folder tidak ditemukan.' };
+    }
+    activeBatchFolders.delete(batchId);
+    if (payload?.openFolder && allowedExportFolders.has(targetDir)) {
+      await shell.openPath(targetDir).catch(() => {});
+    }
+    return { ok: true, folderPath: targetDir };
+  });
+
+  ipcMain.handle('desktop:open-export-folder', async (_event, payload) => {
+    const requested = typeof payload?.folderPath === 'string' ? path.resolve(payload.folderPath) : '';
+    if (!requested || !allowedExportFolders.has(requested) || !fs.existsSync(requested)) {
+      return { ok: false };
+    }
+    await shell.openPath(requested).catch(() => {});
+    return { ok: true };
+  });
 }
 
 function setupAutoUpdater() {
@@ -419,6 +516,7 @@ async function createDesktopWindow() {
 
 app.whenReady().then(() => {
   setupAutoUpdater();
+  setupBatchExportIpc();
   createDesktopWindow().catch((err) => {
     dialog.showErrorBox(
       `Gagal Membuka AutoClip v${app.getVersion()}`,
