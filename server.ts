@@ -17,6 +17,16 @@ import {
 } from './serverVideoEngine.ts';
 import { buildStandaloneZipBuffer } from './serverZip.ts';
 import { inspectVideoAudioAndFrames } from './serverAudioScanner.ts';
+import {
+  cleanupPartialStreamFiles,
+  detectYtDlp,
+  fetchStreamMediaInfo,
+  getPlatformDisplayName,
+  spawnStreamDownload,
+  validateStreamUrl,
+  type StreamPlatform,
+  type UrlImportQuality,
+} from './serverStreamImporter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -428,8 +438,28 @@ interface RenderJob {
   proc?: ReturnType<typeof spawn>;
 }
 
+interface UrlImportJob {
+  id: string;
+  sourceId: string;
+  outputBasePath: string;
+  platform: StreamPlatform;
+  title: string;
+  sourceUrl: string;
+  status: 'downloading' | 'merging' | 'probing' | 'done' | 'error' | 'cancelled';
+  progress: number;
+  speed?: string;
+  eta?: string;
+  fileName?: string;
+  probe?: VideoProbeInfo;
+  bytes?: number;
+  error?: string;
+  createdAt: number;
+  proc?: ReturnType<typeof spawn>;
+}
+
 const storedSources = new Map<string, StoredSource>();
 const renderJobs = new Map<string, RenderJob>();
+const urlImportJobs = new Map<string, UrlImportJob>();
 
 function cleanupStaleUploads() {
   const now = Date.now();
@@ -450,6 +480,14 @@ function cleanupStaleUploads() {
       safeUnlink(job.outputPath);
       if (job.assPath) safeUnlink(job.assPath);
       renderJobs.delete(id);
+    }
+  }
+  for (const [id, job] of urlImportJobs.entries()) {
+    if (now - job.createdAt > 30 * 60 * 1000 && job.status !== 'downloading' && job.status !== 'merging' && job.status !== 'probing') {
+      if (job.status !== 'done') {
+        cleanupPartialStreamFiles(job.outputBasePath);
+      }
+      urlImportJobs.delete(id);
     }
   }
 }
@@ -834,6 +872,71 @@ async function startServer() {
     src.createdAt = Date.now();
 
     res.json({ ok: true, sourceId, probe });
+  });
+
+  // Stream a stored source video (e.g., downloaded live VOD) with HTTP Range support
+  app.get('/api/source-file/:sourceId', (req: Request, res: Response) => {
+    const sourceId = sanitizeUploadId(req.params.sourceId);
+    if (!sourceId) {
+      res.status(400).json({ error: 'sourceId tidak valid.' });
+      return;
+    }
+
+    const src = storedSources.get(sourceId);
+    if (!src || !fs.existsSync(src.path)) {
+      res.status(404).json({ error: 'File video sumber tidak ditemukan atau sudah kedaluwarsa.' });
+      return;
+    }
+
+    const baseDir = path.resolve(os.tmpdir());
+    const resolvedPath = path.resolve(src.path);
+    if (!resolvedPath.startsWith(baseDir + path.sep)) {
+      res.status(403).json({ error: 'Akses file ditolak.' });
+      return;
+    }
+
+    src.createdAt = Date.now();
+    const stat = fs.statSync(resolvedPath);
+    const totalSize = stat.size;
+    const extKey = src.ext.replace(/^\./, '').toLowerCase();
+    const contentType = getFormatContentType(extKey || 'mp4');
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(totalSize - 1, Number(match[2])) : totalSize - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      res.setHeader('Content-Type', contentType);
+      const stream = fs.createReadStream(resolvedPath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    res.setHeader('Content-Type', contentType);
+    const stream = fs.createReadStream(resolvedPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+    });
+    stream.pipe(res);
   });
 
   app.use(express.json({ limit: '60mb' }));
@@ -1350,11 +1453,254 @@ async function startServer() {
   app.get('/api/export-capabilities', (req: Request, res: Response) => {
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const encoders = ffmpegAvailable ? detectHardwareEncoders(refresh).capabilities : [];
+    const ytdlp = detectYtDlp(refresh);
     res.json({
       ffmpeg: ffmpegAvailable,
       formats: ffmpegAvailable ? ['mp4', 'mov', 'mkv', 'webm'] : ['webm'],
       encoders,
+      urlImport: {
+        available: ytdlp.available && ffmpegAvailable,
+        ytDlpAvailable: ytdlp.available,
+        ytDlpVersion: ytdlp.version,
+        platforms: ['youtube', 'twitch', 'tiktok', 'kick'],
+      },
     });
+  });
+
+  // Inspect live/VOD metadata from YouTube, Twitch, TikTok, or Kick
+  app.post('/api/import-url/info', async (req: Request, res: Response) => {
+    const checked = validateStreamUrl(req.body?.url);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
+
+    const ytdlp = detectYtDlp();
+    if (!ytdlp.available) {
+      res.status(501).json({
+        error:
+          'Fitur unduh langsung tautan YouTube/Twitch/TikTok/Kick membutuhkan yt-dlp di PC atau server. Pasang dengan perintah "winget install yt-dlp.yt-dlp" di Windows (atau "brew install yt-dlp" di Mac), lalu jalankan ulang AutoClip — atau unggah file rekaman MP4/MKV langsung.',
+        code: 'YT_DLP_MISSING',
+      });
+      return;
+    }
+
+    try {
+      const info = await fetchStreamMediaInfo(checked.url, checked.platform);
+      res.json({ ok: true, info });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (raw === 'YT_DLP_MISSING') {
+        res.status(501).json({
+          error:
+            'yt-dlp belum terpasang. Pasang yt-dlp untuk mengunduh tautan live/VOD secara langsung.',
+          code: 'YT_DLP_MISSING',
+        });
+        return;
+      }
+      res.status(422).json({ error: raw });
+    }
+  });
+
+  // Start background download job from YouTube, Twitch, TikTok, or Kick
+  app.post('/api/import-url/start', (req: Request, res: Response) => {
+    cleanupStaleUploads();
+    const checked = validateStreamUrl(req.body?.url);
+    if (!checked.ok) {
+      res.status(400).json({ error: checked.error });
+      return;
+    }
+
+    if (!ffmpegAvailable) {
+      res.status(501).json({ error: 'FFmpeg tidak tersedia di server untuk memproses video tautan.' });
+      return;
+    }
+
+    const ytdlp = detectYtDlp();
+    if (!ytdlp.available) {
+      res.status(501).json({
+        error:
+          'yt-dlp belum terpasang di server ini. Jalankan AutoClip Desktop di PC dengan yt-dlp terpasang (winget install yt-dlp.yt-dlp) atau unggah file video secara langsung.',
+        code: 'YT_DLP_MISSING',
+      });
+      return;
+    }
+
+    try {
+      const statFs = (fs as unknown as { statfsSync?: (p: string) => { bavail: number; bsize: number } }).statfsSync;
+      if (typeof statFs === 'function') {
+        const info = statFs(os.tmpdir());
+        if (info.bavail * info.bsize < 256 * 1024 * 1024) {
+          res.status(507).json({
+            error: 'Ruang penyimpanan sementara hampir penuh. Hapus file lama atau pilih rentang waktu lebih pendek.',
+          });
+          return;
+        }
+      }
+    } catch {
+      // ignore on platforms without statfsSync
+    }
+
+    const rawQuality = String(req.body?.quality || '720p').toLowerCase();
+    const quality: UrlImportQuality = (['source', '1080p', '720p', '480p'].includes(rawQuality)
+      ? rawQuality
+      : '720p') as UrlImportQuality;
+
+    const rawStart = req.body?.startTime;
+    const rawEnd = req.body?.endTime;
+    const startTime =
+      rawStart !== null && rawStart !== undefined && rawStart !== '' && Number.isFinite(Number(rawStart))
+        ? Math.max(0, Number(rawStart))
+        : null;
+    const endTime =
+      rawEnd !== null && rawEnd !== undefined && rawEnd !== '' && Number.isFinite(Number(rawEnd))
+        ? Math.max(0, Number(rawEnd))
+        : null;
+
+    if (startTime !== null && endTime !== null && endTime > 0 && endTime <= startTime) {
+      res.status(400).json({ error: 'Waktu selesai harus lebih besar daripada waktu mulai.' });
+      return;
+    }
+
+    const jobId = crypto.randomBytes(10).toString('hex');
+    const sourceId = crypto.randomBytes(12).toString('hex');
+    const outputBasePath = path.join(os.tmpdir(), `klip-src-${sourceId}`);
+    const rawTitle = String(req.body?.title || `${getPlatformDisplayName(checked.platform)} Live VOD`).trim().slice(0, 140);
+
+    const job: UrlImportJob = {
+      id: jobId,
+      sourceId,
+      outputBasePath,
+      platform: checked.platform,
+      title: rawTitle || `${getPlatformDisplayName(checked.platform)} Stream`,
+      sourceUrl: checked.url,
+      status: 'downloading',
+      progress: 1,
+      createdAt: Date.now(),
+    };
+    urlImportJobs.set(jobId, job);
+
+    try {
+      const { proc, done } = spawnStreamDownload({
+        url: checked.url,
+        platform: checked.platform,
+        quality,
+        outputBasePath,
+        startTime,
+        endTime,
+        onProgress: (info) => {
+          if (job.status === 'cancelled') return;
+          job.status = info.stage;
+          job.progress = info.percent;
+          if (info.speed) job.speed = info.speed;
+          if (info.eta) job.eta = info.eta;
+        },
+      });
+      job.proc = proc;
+
+      done
+        .then((downloadedPath) => {
+          if (job.status === 'cancelled') {
+            safeUnlink(downloadedPath);
+            cleanupPartialStreamFiles(outputBasePath);
+            return;
+          }
+
+          job.status = 'probing';
+          job.progress = 97;
+
+          const stat = fs.statSync(downloadedPath);
+          const ext = getSafeVideoExt(downloadedPath);
+          const probe = probeVideoFile(downloadedPath);
+
+          if (!probe.duration || probe.duration < 1) {
+            safeUnlink(downloadedPath);
+            cleanupPartialStreamFiles(outputBasePath);
+            job.status = 'error';
+            job.error = 'Video yang diunduh kosong atau durasinya tidak terbaca.';
+            return;
+          }
+
+          const safeSlug =
+            job.title
+              .replace(/[^a-zA-Z0-9 _-]/g, '')
+              .trim()
+              .replace(/\s+/g, '-')
+              .slice(0, 64) || `${job.platform}-vod`;
+          const finalFileName = `${safeSlug}${ext}`;
+
+          storedSources.set(sourceId, {
+            path: downloadedPath,
+            ext,
+            createdAt: Date.now(),
+            bytes: stat.size,
+            probe,
+          });
+
+          job.fileName = finalFileName;
+          job.probe = probe;
+          job.bytes = stat.size;
+          job.progress = 100;
+          job.status = 'done';
+        })
+        .catch((err) => {
+          if (job.status === 'cancelled') return;
+          cleanupPartialStreamFiles(outputBasePath);
+          job.status = 'error';
+          job.error = err instanceof Error ? err.message : 'Gagal mengunduh video dari tautan.';
+        });
+    } catch (err) {
+      cleanupPartialStreamFiles(outputBasePath);
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Gagal memulai pengunduhan video.';
+      res.status(500).json({ error: job.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      jobId,
+      sourceId,
+      platform: checked.platform,
+    });
+  });
+
+  app.get('/api/import-url/status/:jobId', (req: Request, res: Response) => {
+    const job = urlImportJobs.get(String(req.params.jobId || ''));
+    if (!job) {
+      res.status(404).json({ error: 'Status unduhan tidak ditemukan.' });
+      return;
+    }
+    res.json({
+      status: job.status,
+      progress: job.progress,
+      speed: job.speed,
+      eta: job.eta,
+      sourceId: job.status === 'done' ? job.sourceId : undefined,
+      fileName: job.fileName,
+      title: job.title,
+      platform: job.platform,
+      probe: job.probe,
+      bytes: job.bytes,
+      error: job.error,
+    });
+  });
+
+  app.post('/api/import-url/cancel/:jobId', (req: Request, res: Response) => {
+    const job = urlImportJobs.get(String(req.params.jobId || ''));
+    if (job) {
+      job.status = 'cancelled';
+      if (job.proc && job.proc.exitCode === null) {
+        job.proc.kill('SIGTERM');
+      }
+      cleanupPartialStreamFiles(job.outputBasePath);
+      const stored = storedSources.get(job.sourceId);
+      if (stored) {
+        safeUnlink(stored.path);
+        storedSources.delete(job.sourceId);
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/inspect-source', async (req: Request, res: Response) => {

@@ -82,12 +82,17 @@ export const GuideView: React.FC<{ onGoToStudio: () => void }> = ({ onGoToStudio
       <div className="divide-y divide-white/[0.08]">
         <section className="grid grid-cols-1 gap-4 py-8 sm:grid-cols-12">
           <div className="sm:col-span-4">
-            <h2 className="text-base font-semibold text-[#F1F3F6]">01. Unggah video sumber</h2>
+            <h2 className="text-base font-semibold text-[#F1F3F6]">
+              01. Unggah video atau tempel tautan live
+            </h2>
           </div>
           <div className="text-sm leading-relaxed text-[#9AA2B0] sm:col-span-8">
-            Pilih file rekaman MP4, WebM, atau MOV. Browser akan membaca gelombang audio asli dan
-            mengambil beberapa cuplikan gambar sebagai acuan visual. Untuk video yang sangat panjang
-            atau tanpa audio yang jernih, Anda juga dapat menempelkan transkrip atau isi SRT.
+            Pilih file rekaman MP4, WebM, MOV, atau MKV, maupun tempel tautan replay live / VOD /
+            clip dari <strong>YouTube, Twitch, TikTok,</strong> atau <strong>Kick</strong>. Untuk
+            impor tautan langsung di mode PC/Desktop, pastikan{' '}
+            <code className="font-mono text-xs text-[#E5E9F0]">yt-dlp</code> terpasang (misalnya{' '}
+            <code className="font-mono text-xs text-[#E5E9F0]">winget install yt-dlp.yt-dlp</code>).
+            Gunakan opsi rentang waktu agar tidak perlu mengunduh seluruh siaran berjam-jam.
           </div>
         </section>
 

@@ -107,3 +107,36 @@ export interface SavedProjectMeta {
   updatedAt: string;
   clips: ClipItem[];
 }
+
+export type StreamPlatform = 'youtube' | 'twitch' | 'tiktok' | 'kick';
+
+export type UrlImportQuality = 'source' | '1080p' | '720p' | '480p';
+
+export interface UrlImportCapability {
+  available: boolean;
+  ytDlpAvailable: boolean;
+  ytDlpVersion?: string | null;
+  platforms: StreamPlatform[];
+}
+
+export interface StreamMediaInfo {
+  platform: StreamPlatform;
+  normalizedUrl: string;
+  title: string;
+  uploader: string;
+  duration: number;
+  isLive: boolean;
+  wasLive: boolean;
+  thumbnail: string | null;
+  availableHeights: number[];
+  maxHeight: number | null;
+}
+
+export interface UrlImportParams {
+  url: string;
+  quality: UrlImportQuality;
+  startTime?: number | null;
+  endTime?: number | null;
+  title?: string;
+}
+

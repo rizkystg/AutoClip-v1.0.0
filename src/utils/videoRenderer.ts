@@ -925,3 +925,146 @@ export async function renderClipDirectOnServer(
     }
   }
 }
+
+export interface StreamUrlImportResult {
+  sourceId: string;
+  fileName: string;
+  title: string;
+  platform: 'youtube' | 'twitch' | 'tiktok' | 'kick';
+  probe: ProbedSourceInfo;
+  bytes?: number;
+}
+
+export interface StreamUrlInfoPayload {
+  platform: 'youtube' | 'twitch' | 'tiktok' | 'kick';
+  normalizedUrl: string;
+  title: string;
+  uploader: string;
+  duration: number;
+  isLive: boolean;
+  wasLive: boolean;
+  thumbnail: string | null;
+  availableHeights: number[];
+  maxHeight: number | null;
+}
+
+export async function fetchStreamUrlInfo(
+  url: string,
+  signal?: AbortSignal
+): Promise<StreamUrlInfoPayload> {
+  const res = await fetch('/api/import-url/info', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const msg = await readErrorResponse(res, 'Gagal membaca informasi video dari tautan');
+    throw new Error(msg);
+  }
+
+  const data = await res.json();
+  if (!data?.info) {
+    throw new Error('Metadata video tidak ditemukan.');
+  }
+  return data.info as StreamUrlInfoPayload;
+}
+
+export async function importStreamUrlToServer(params: {
+  url: string;
+  quality: 'source' | '1080p' | '720p' | '480p';
+  startTime?: number | null;
+  endTime?: number | null;
+  title?: string;
+  signal?: AbortSignal;
+  onProgress: (info: {
+    percent: number;
+    status: 'downloading' | 'merging' | 'probing';
+    speed?: string;
+    eta?: string;
+  }) => void;
+}): Promise<StreamUrlImportResult> {
+  const { url, quality, startTime, endTime, title, signal, onProgress } = params;
+
+  const startRes = await fetch('/api/import-url/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, quality, startTime, endTime, title }),
+    signal,
+  });
+
+  if (!startRes.ok) {
+    const msg = await readErrorResponse(startRes, 'Gagal memulai pengunduhan video dari tautan');
+    throw new Error(msg);
+  }
+
+  const startData = await startRes.json();
+  const jobId: string = startData.jobId;
+  if (!jobId) {
+    throw new Error('Server tidak mengembalikan ID tugas unduhan.');
+  }
+
+  const onAbort = () => {
+    fetch(`/api/import-url/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' }).catch(() => {});
+  };
+  if (signal) {
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    onProgress({ percent: 1, status: 'downloading' });
+
+    while (true) {
+      if (signal?.aborted) {
+        throw new Error('Pengunduhan dibatalkan.');
+      }
+
+      await new Promise((r) => setTimeout(r, 650));
+
+      const statusRes = await fetch(`/api/import-url/status/${encodeURIComponent(jobId)}`, {
+        signal,
+      });
+      if (!statusRes.ok) {
+        const msg = await readErrorResponse(statusRes, 'Gagal membaca progres unduhan video');
+        throw new Error(msg);
+      }
+
+      const st = await statusRes.json();
+      if (st.status === 'downloading' || st.status === 'merging' || st.status === 'probing') {
+        onProgress({
+          percent: Math.max(1, Math.min(99, Number(st.progress) || 1)),
+          status: st.status,
+          speed: st.speed,
+          eta: st.eta,
+        });
+        continue;
+      }
+
+      if (st.status === 'done' && st.sourceId) {
+        onProgress({ percent: 100, status: 'probing' });
+        return {
+          sourceId: String(st.sourceId),
+          fileName: String(st.fileName || `${st.platform || 'live'}-vod.mp4`),
+          title: String(st.title || 'Live VOD'),
+          platform: st.platform,
+          probe: st.probe as ProbedSourceInfo,
+          bytes: typeof st.bytes === 'number' ? st.bytes : undefined,
+        };
+      }
+
+      if (st.status === 'cancelled') {
+        throw new Error('Pengunduhan dibatalkan.');
+      }
+
+      if (st.status === 'error') {
+        throw new Error(st.error || 'Gagal mengunduh video dari tautan.');
+      }
+    }
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+

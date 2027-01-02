@@ -16,6 +16,8 @@ import type {
   KeyframeInput,
   SavedProjectMeta,
   SubtitleStylePreset,
+  UrlImportCapability,
+  UrlImportParams,
 } from './types';
 import {
   extractKeyframes,
@@ -24,6 +26,7 @@ import {
 } from './utils/mediaProcessor';
 import {
   exportClipToWebm,
+  importStreamUrlToServer,
   inspectSourceOnServer,
   renderClipDirectOnServer,
   uploadSourceVideoChunks,
@@ -151,6 +154,13 @@ export default function App() {
   const [desktopVersion, setDesktopVersion] = useState<string>('');
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
   const [browserUpdateNotice, setBrowserUpdateNotice] = useState<BrowserUpdateNotice | null>(null);
+  const [urlImportCapability, setUrlImportCapability] = useState<UrlImportCapability | null>(null);
+  const [urlDownloadProgress, setUrlDownloadProgress] = useState<{
+    percent: number;
+    stage: string;
+    speed?: string;
+    eta?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!desktopVersion) return;
@@ -255,6 +265,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const reattachInputRef = useRef<HTMLInputElement | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
+  const urlImportAbortRef = useRef<AbortController | null>(null);
   const sourceFileRef = useRef<File | null>(null);
   const serverSourceIdRef = useRef<string | null>(null);
   const analysisCacheRef = useRef<{
@@ -324,6 +335,9 @@ export default function App() {
         if (data && Array.isArray(data.encoders)) {
           setEncoderCapabilities(data.encoders);
         }
+        if (data && data.urlImport && typeof data.urlImport.ytDlpAvailable === 'boolean') {
+          setUrlImportCapability(data.urlImport as UrlImportCapability);
+        }
       })
       .catch(() => {});
   }, []);
@@ -339,6 +353,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       exportAbortRef.current?.abort();
+      urlImportAbortRef.current?.abort();
     };
   }, []);
 
@@ -532,6 +547,135 @@ export default function App() {
     }
   };
 
+  const handleCancelUrlImport = useCallback(() => {
+    urlImportAbortRef.current?.abort();
+    urlImportAbortRef.current = null;
+    setUrlDownloadProgress(null);
+    setIsProcessing(false);
+    setProcessingStage('');
+  }, []);
+
+  const handleStartFromUrl = async (params: UrlImportParams, manualTranscript: string) => {
+    setErrorMessage(null);
+    setIsProcessing(true);
+    setProcessingStage('Menghubungi tautan stream...');
+    setUrlDownloadProgress({ percent: 1, stage: 'Menyiapkan unduhan stream...' });
+
+    const controller = new AbortController();
+    urlImportAbortRef.current = controller;
+
+    try {
+      const imported = await importStreamUrlToServer({
+        url: params.url,
+        quality: params.quality,
+        startTime: params.startTime,
+        endTime: params.endTime,
+        title: params.title,
+        signal: controller.signal,
+        onProgress: (info) => {
+          const stageLabel =
+            info.status === 'merging'
+              ? 'Menggabungkan audio & video...'
+              : info.status === 'probing'
+              ? 'Membaca metadata video...'
+              : 'Mengunduh video live/VOD...';
+          setProcessingStage(`${stageLabel} (${info.percent}%)`);
+          setUrlDownloadProgress({
+            percent: info.percent,
+            stage: stageLabel,
+            speed: info.speed,
+            eta: info.eta,
+          });
+        },
+      });
+
+      setUrlDownloadProgress(null);
+      const videoDur = imported.probe?.duration || 60;
+      const targetFrames = Math.min(32, Math.max(18, options.maxClips + 10));
+
+      setProcessingStage('Memindai lonjakan audio & momen game...');
+      const inspected = await inspectSourceOnServer(
+        imported.sourceId,
+        videoDur,
+        targetFrames,
+        controller.signal
+      );
+
+      setProcessingStage('Mendeteksi momen terbaik...');
+      const response = await fetch('/api/analyze-clips', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: imported.fileName,
+          duration: videoDur,
+          audioBase64: inspected.audioBase64,
+          audioMimeType: inspected.audioMimeType || 'audio/mp3',
+          keyframes: inspected.keyframes,
+          audioSpikes: inspected.audioSpikes,
+          transcript: manualTranscript,
+          options,
+        }),
+        signal: controller.signal,
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload?.error || 'Gagal menganalisis video hasil unduhan.');
+      }
+
+      const detectedClips: ClipItem[] = Array.isArray(payload.clips) ? payload.clips : [];
+      if (detectedClips.length === 0) {
+        throw new Error('Tidak ada momen klip yang ditemukan pada video tersebut.');
+      }
+
+      revokePreviousUrl(videoUrl);
+      sourceFileRef.current = null;
+      serverSourceIdRef.current = imported.sourceId;
+      analysisCacheRef.current = {
+        audioBase64: inspected.audioBase64,
+        audioMimeType: inspected.audioMimeType || 'audio/mp3',
+        keyframes: inspected.keyframes,
+        audioSpikes: inspected.audioSpikes,
+        transcript: manualTranscript,
+      };
+
+      const dims = {
+        width: imported.probe?.width || 1280,
+        height: imported.probe?.height || 720,
+      };
+
+      setSourceFps(imported.probe?.fps || null);
+      setProjectId(`proj-${Date.now()}`);
+      setFileName(imported.fileName);
+      setVideoUrl(`/api/source-file/${encodeURIComponent(imported.sourceId)}`);
+      setDuration(videoDur);
+      setVideoDims(dims);
+      setWaveformPeaks(inspected.peaks);
+      setVideoSummary(payload.summary || '');
+      setClips(detectedClips);
+      setActiveClipId(detectedClips[0].id);
+      setExportJobs({});
+      setCurrentTime(detectedClips[0].startTime);
+      setIsPlaying(false);
+      // Automatically fit horizontal VODs (Twitch/YouTube/Kick) or cover vertical ones (TikTok)
+      setFramingMode(dims.width > dims.height ? 'blur-fit' : 'cover');
+      setView('studio');
+    } catch (err) {
+      if (controller.signal.aborted) {
+        setErrorMessage('Pengunduhan video dibatalkan.');
+      } else {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Gagal mengambil video dari tautan.'
+        );
+      }
+    } finally {
+      urlImportAbortRef.current = null;
+      setUrlDownloadProgress(null);
+      setIsProcessing(false);
+      setProcessingStage('');
+    }
+  };
+
   const handleReattachFile = async (file: File | undefined) => {
     if (!file) return;
     const nextUrl = URL.createObjectURL(file);
@@ -560,6 +704,8 @@ export default function App() {
 
   const handleResetProject = () => {
     exportAbortRef.current?.abort();
+    urlImportAbortRef.current?.abort();
+    setUrlDownloadProgress(null);
     if (videoRef.current) videoRef.current.pause();
     revokePreviousUrl(videoUrl);
     sourceFileRef.current = null;
@@ -775,11 +921,11 @@ export default function App() {
 
     const sourceFile = sourceFileRef.current;
 
-    // Primary path: direct single-pass FFmpeg render from original source file (preserves true 60fps & quality!)
-    if (ffmpegReady && sourceFile) {
+    // Primary path: direct single-pass FFmpeg render from original source file or server-imported VOD
+    if (ffmpegReady && (sourceFile || serverSourceIdRef.current)) {
       try {
         let sourceId = serverSourceIdRef.current;
-        if (!sourceId) {
+        if (!sourceId && sourceFile) {
           setExportJobs((prev) => ({
             ...prev,
             [clip.id]: {
@@ -810,6 +956,9 @@ export default function App() {
           if (uploaded.probe?.width && uploaded.probe?.height) {
             setVideoDims({ width: uploaded.probe.width, height: uploaded.probe.height });
           }
+        }
+        if (!sourceId) {
+          throw new Error('Sumber video tidak tersedia di server. Muat ulang video atau unggah file asli.');
         }
 
         const executeRender = async (sid: string) =>
@@ -853,8 +1002,8 @@ export default function App() {
         try {
           result = await executeRender(sourceId);
         } catch (err) {
-          // If server restarted or source expired (404), re-upload once transparently
-          if ((err as { status?: number })?.status === 404 && !signal?.aborted) {
+          // If server restarted or source expired (404), re-upload once transparently when local File exists
+          if ((err as { status?: number })?.status === 404 && !signal?.aborted && sourceFile) {
             serverSourceIdRef.current = null;
             setExportJobs((prev) => ({
               ...prev,
@@ -1157,6 +1306,10 @@ export default function App() {
           options={options}
           onChangeOptions={setOptions}
           onStartVideo={handleStartVideo}
+          onStartFromUrl={handleStartFromUrl}
+          onCancelUrlImport={handleCancelUrlImport}
+          urlImportCapability={urlImportCapability}
+          urlDownloadProgress={urlDownloadProgress}
           savedProjects={savedProjects}
           onOpenSavedMeta={handleOpenSavedMeta}
           onDeleteSavedMeta={handleDeleteSavedMeta}

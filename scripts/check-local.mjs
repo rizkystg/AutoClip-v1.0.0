@@ -101,8 +101,10 @@ if (!envStatus.exists) {
 
 const ffmpegOk = hasBinary('ffmpeg');
 const ffprobeOk = hasBinary('ffprobe');
+const ytdlpOk = hasBinary('yt-dlp', ['--version']);
 console.log(`FFmpeg      : ${ffmpegOk ? 'OK' : 'BELUM TERPASANG (wajib untuk render lokal)'}`);
 console.log(`FFprobe     : ${ffprobeOk ? 'OK' : 'BELUM TERPASANG'}`);
+console.log(`yt-dlp      : ${ytdlpOk ? 'OK (siap impor live YouTube/Twitch/TikTok/Kick)' : 'Opsional (pasang: winget install yt-dlp.yt-dlp)'}`);
 
 if (ffmpegOk) {
   const compiled = getCompiledEncoders();
