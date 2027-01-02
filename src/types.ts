@@ -74,12 +74,15 @@ export interface EncoderCapability {
   reason?: string;
 }
 
+export type ColorGradingPreset = 'none' | 'vibrant' | 'cinematic' | 'punchy' | 'noir';
+
 export interface ExportSettings {
   format: ExportFormat;
   resolution: ExportResolution;
   quality: ExportQuality;
   fps: ExportFps;
   encoder: ExportEncoder;
+  colorPreset: ColorGradingPreset;
 }
 
 export interface ExportJobState {

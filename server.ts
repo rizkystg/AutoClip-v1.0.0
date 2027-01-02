@@ -914,6 +914,11 @@ async function startServer() {
       ? subtitles.filter((s: any) => s && s.end > safeStart && s.start < safeEnd && String(s.text || '').trim())
       : [];
 
+    const rawColor = String(exportSettings.colorPreset || 'none').toLowerCase();
+    const colorPreset = ['none', 'vibrant', 'cinematic', 'punchy', 'noir'].includes(rawColor)
+      ? rawColor
+      : 'none';
+
     // Pre-calculate output dimensions for ASS vector subtitles
     const prelimArgs = buildDirectRenderArgs({
       inputPath: src.path,
@@ -928,6 +933,7 @@ async function startServer() {
       quality,
       fps,
       encoder,
+      colorPreset,
       probe,
     });
 
@@ -959,6 +965,7 @@ async function startServer() {
       quality,
       fps,
       encoder,
+      colorPreset,
       probe,
     });
 

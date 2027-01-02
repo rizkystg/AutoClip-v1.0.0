@@ -204,6 +204,24 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
         </div>
 
         <div className="space-y-1">
+          <label htmlFor="compact-color" className="block text-[11px] text-[#8E96A4]">
+            Efek Warna / LUT (Color Grading)
+          </label>
+          <select
+            id="compact-color"
+            value={settings.colorPreset || 'none'}
+            onChange={(e) => onChange({ ...settings, colorPreset: e.target.value as any })}
+            className="w-full rounded-md border border-white/10 bg-[#15181F] px-2.5 py-1.5 text-xs font-medium text-[#F1F3F6] outline-none focus:border-orange-500/70"
+          >
+            <option value="none">Normal (Tanpa Filter)</option>
+            <option value="vibrant">Vibrant Gaming (Kontras &amp; Warna Cerah)</option>
+            <option value="cinematic">Cinematic (Nuansa Film / Moody)</option>
+            <option value="punchy">Punchy Highlights (Tajam &amp; Padat)</option>
+            <option value="noir">Noir (Monokrom / Hitam Putih)</option>
+          </select>
+        </div>
+
+        <div className="space-y-1">
           <label htmlFor="compact-encoder" className="block text-[11px] text-[#8E96A4]">
             Encoder Render (GPU / Hardware)
           </label>
@@ -370,7 +388,37 @@ export const ExportSettingsPanel: React.FC<ExportSettingsPanelProps> = ({
         </div>
       </div>
 
-      <div className="mt-5 border-t border-white/[0.08] pt-4">
+      <div className="mt-5 border-t border-white/[0.08] pt-4 space-y-3">
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <span className="shrink-0 text-xs font-medium text-[#9AA2B0]">
+            Efek Warna &amp; Filter Game (Color Grading / LUT)
+          </span>
+          <div className="flex flex-wrap gap-1 rounded-lg bg-[#0E1014] p-1">
+            {[
+              { id: 'none', label: 'Normal' },
+              { id: 'vibrant', label: 'Vibrant Gaming' },
+              { id: 'cinematic', label: 'Cinematic' },
+              { id: 'punchy', label: 'Punchy' },
+              { id: 'noir', label: 'Noir' },
+            ].map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onChange({ ...settings, colorPreset: p.id as any })}
+                className={`whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  (settings.colorPreset || 'none') === p.id
+                    ? 'bg-[#262B37] text-[#F1F3F6]'
+                    : 'text-[#8E96A4] hover:text-[#F1F3F6]'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-4 border-t border-white/[0.08] pt-4">
         <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
           <span className="shrink-0 text-xs font-medium text-[#9AA2B0]">
             Encoder Render (GPU / Hardware)

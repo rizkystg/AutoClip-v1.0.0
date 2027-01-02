@@ -41,6 +41,7 @@ export interface DirectRenderConfig {
   quality: 'max' | 'high' | 'balanced';
   fps: 'source' | 30 | 60;
   encoder?: EncoderPreference;
+  colorPreset?: string;
   probe: VideoProbeInfo;
 }
 
@@ -529,13 +530,31 @@ export function buildDirectRenderArgs(cfg: DirectRenderConfig): {
       `[0:v]split=2[bgsrc][fgsrc]`,
       `[bgsrc]scale=${bgSmallW}:${bgSmallH}:force_original_aspect_ratio=increase,crop=${bgSmallW}:${bgSmallH},gblur=sigma=8,eq=brightness=-0.18,scale=${outW}:${outH}:flags=bilinear[bg]`,
       `[fgsrc]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=lanczos[fg]`,
-      `[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base]`
+      `[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1`
     );
   } else {
     filters.push(
-      `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH}:(iw-ow)*${cropXRatio}:(ih-oh)/2,setsar=1[base]`
+      `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH}:(iw-ow)*${cropXRatio}:(ih-oh)/2,setsar=1`
     );
   }
+
+  // Color grading filter (LUT / eq)
+  let colorExpr = '';
+  const cp = String(cfg.colorPreset || 'none');
+  if (cp === 'vibrant') {
+    colorExpr = ',eq=saturation=1.32:contrast=1.12:brightness=0.03';
+  } else if (cp === 'cinematic') {
+    colorExpr = ',eq=saturation=1.15:contrast=1.22:gamma=0.96:brightness=-0.02';
+  } else if (cp === 'punchy') {
+    colorExpr = ',eq=saturation=1.25:contrast=1.28:brightness=0.02';
+  } else if (cp === 'noir') {
+    colorExpr = ',eq=saturation=0.0:contrast=1.35:brightness=-0.05';
+  }
+
+  if (colorExpr) {
+    filters[filters.length - 1] += colorExpr;
+  }
+  filters[filters.length - 1] += '[base]';
 
   let videoOutLabel = '[base]';
   if (assPath) {

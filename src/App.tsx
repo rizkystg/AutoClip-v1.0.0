@@ -6,6 +6,7 @@ import type {
   AudioSpike,
   ClipItem,
   ClipTone,
+  ColorGradingPreset,
   EncoderCapability,
   ExportEncoder,
   ExportFormat,
@@ -48,9 +49,11 @@ const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   quality: 'max',
   fps: 'source',
   encoder: 'auto',
+  colorPreset: 'none',
 };
 
 const VALID_ENCODERS: ExportEncoder[] = ['auto', 'nvenc', 'amf', 'qsv', 'cpu'];
+const VALID_COLOR_PRESETS: ColorGradingPreset[] = ['none', 'vibrant', 'cinematic', 'punchy', 'noir'];
 
 function loadSavedExportSettings(): ExportSettings {
   try {
@@ -61,12 +64,16 @@ function loadSavedExportSettings(): ExportSettings {
     const encVal: ExportEncoder = VALID_ENCODERS.includes(parsed?.encoder)
       ? parsed.encoder
       : 'auto';
+    const colorVal: ColorGradingPreset = VALID_COLOR_PRESETS.includes(parsed?.colorPreset)
+      ? parsed.colorPreset
+      : 'none';
     return {
       format: ['mp4', 'mov', 'mkv', 'webm'].includes(parsed?.format) ? parsed.format : 'mp4',
       resolution: ['source', '1080p', '720p'].includes(parsed?.resolution) ? parsed.resolution : 'source',
       quality: ['max', 'high', 'balanced'].includes(parsed?.quality) ? parsed.quality : 'max',
       fps: fpsVal,
       encoder: encVal,
+      colorPreset: colorVal,
     };
   } catch {
     return DEFAULT_EXPORT_SETTINGS;
